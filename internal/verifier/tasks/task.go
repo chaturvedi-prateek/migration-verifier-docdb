@@ -8,6 +8,8 @@ package tasks
 
 import (
 	"github.com/10gen/migration-verifier/internal/types"
+	"github.com/10gen/migration-verifier/mslices"
+	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/mongodb-labs/migration-tools/option"
 	"github.com/rs/zerolog"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -45,19 +47,23 @@ const (
 	// --------------------------------------------------
 	// Task types:
 	//
-	// NB: The non-primary task types picked by workers should be in
-	// lexicographical order of execution order. For example, we want the
-	// recheck queue tasks to start ASAP, and we want the
-	// collection-metadata tasks to run before the document tasks.
-	// `Primary` is excluded from this ordering requirement.
+	// NB: Workers claim the types in PriorityTypes first, in that order.
+	// They claim any other non-primary type only when no priority task is
+	// available. See PriorityTypes for details.
 	// --------------------------------------------------
+
+	// A partitionIDRange task samples a range of _id values and inserts
+	// verify-documents tasks for that range. If its bounds are both
+	// ObjectIDs, it may instead split the rest of its range into two new
+	// partitionIDRange tasks.
+	PartitionIDRange Type = "partitionIDRange"
 
 	// A processRecheckQueue task converts enqueued rechecks into new
 	// document-recheck tasks.
 	ProcessRecheckQueue Type = "processRecheckQueue"
 
-	// A verifyCollection task verifies collection metadata
-	// and, in generation 0, inserts verify-documents tasks for _id ranges.
+	// A verifyCollection task verifies collection metadata. In generation 0
+	// it also inserts verifyDocuments and partitionIDRange tasks.
 	VerifyCollection Type = "verifyCollection"
 
 	// The “workhorse” task type: verify a partition of documents.
@@ -66,6 +72,44 @@ const (
 	// The primary task creates a verifyCollection task for each
 	// namespace.
 	Primary Type = "primary"
+)
+
+// AllTypes lists every task type. A test ensures that it includes every Type
+// constant, so code that iterates over it (e.g., the active-workers gauge)
+// covers new task types automatically.
+var AllTypes = mapset.NewSet(
+	PartitionIDRange,
+	ProcessRecheckQueue,
+	VerifyCollection,
+	VerifyDocuments,
+	Primary,
+)
+
+// WorkerTaskTypes returns the task types that workers process, which is every
+// type but Primary.
+func WorkerTaskTypes() mapset.Set[Type] {
+	types := AllTypes.Clone()
+	types.Remove(Primary)
+
+	return types
+}
+
+// PriorityTypes are the task types that workers claim before any others.
+// Workers claim them in this order:
+//   - Recheck queue processing creates the generation’s document tasks,
+//     so it should start ASAP.
+//   - Collection-metadata tasks should run before document tasks.
+//   - Document comparison is the bulk of the verifier’s work.
+//
+// Workers claim other (non-primary) types, e.g., partitioning, only when
+// none of these is available.
+//
+// NB: The worker’s query sorts on type, so this must be in lexicographical
+// order.
+var PriorityTypes = mslices.Of(
+	ProcessRecheckQueue,
+	VerifyCollection,
+	VerifyDocuments,
 )
 
 // Task stores source cluster info
@@ -108,6 +152,13 @@ type Task struct {
 
 	// DstTimestamp is like SrcChangeOpTime but for the destination.
 	DstTimestamp option.Option[bson.Timestamp]
+
+	// ParentTaskID is the ID of the task that created this task, if any:
+	//   - the verifyCollection task that created this partitionIDRange task,
+	//   - the partitionIDRange task that split its range to create this
+	//     partitionIDRange task, or
+	//   - the partitionIDRange task that created this verify-documents task.
+	ParentTaskID option.Option[bson.ObjectID] `bson:"parent_task_id,omitempty"`
 }
 
 func (t *Task) AugmentLogWithDetails(evt *zerolog.Event) {

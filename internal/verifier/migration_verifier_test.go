@@ -144,7 +144,7 @@ func (suite *IntegrationTestSuite) TestPartitionEmptyCollection() {
 		},
 	}
 
-	err := verifier.partitionCollection(ctx, task, 0, 0, 0, false)
+	err := verifier.partitionCollection(ctx, task, 0, 0, 0)
 	require.NoError(err, "should partition collection")
 
 	taskOpt, err := verifier.FindNextVerifyTaskAndUpdate(ctx)
@@ -459,16 +459,20 @@ func (suite *IntegrationTestSuite) TestTypesBetweenBoundaries() {
 	}
 
 	_, err := suite.srcMongoClient.Database("keyhole").Collection("dealers").InsertMany(ctx, []any{
+		bson.D{{"_id", bson.MinKey{}}, {"x", 1}},
 		bson.D{{"_id", nil}},
 		bson.D{{"_id", int32(123)}},
 		bson.D{{"_id", bson.Symbol("oh yeah")}},
+		bson.D{{"_id", bson.MaxKey{}}, {"x", 1}},
 	})
 	suite.Require().NoError(err)
 
 	_, err = suite.dstMongoClient.Database("keyhole").Collection("dealers").InsertMany(ctx, []any{
+		bson.D{{"_id", bson.MinKey{}}, {"x", 2}},
 		bson.D{{"_id", nil}},
 		bson.D{{"_id", int32(123)}},
 		bson.D{{"_id", "oh yeah"}},
+		bson.D{{"_id", bson.MaxKey{}}, {"x", 2}},
 	})
 	suite.Require().NoError(err)
 
@@ -478,10 +482,18 @@ func (suite *IntegrationTestSuite) TestTypesBetweenBoundaries() {
 		docsCount, mismatches int
 	}{
 		{
-			label:     "MinKey to int 999",
-			lower:     bsontools.ToRawValue(bson.MinKey{}),
-			upper:     bsontools.ToRawValue(int32(999)),
-			docsCount: 2,
+			label:      "MinKey to int 999",
+			lower:      bsontools.ToRawValue(bson.MinKey{}),
+			upper:      bsontools.ToRawValue(int32(999)),
+			docsCount:  3,
+			mismatches: 1,
+		},
+		{
+			label:      "MinKey to MaxKey",
+			lower:      bsontools.ToRawValue(bson.MinKey{}),
+			upper:      bsontools.ToRawValue(bson.MaxKey{}),
+			docsCount:  5,
+			mismatches: 4,
 		},
 		{
 			label:     "between numeric types",
@@ -512,15 +524,15 @@ func (suite *IntegrationTestSuite) TestTypesBetweenBoundaries() {
 			label:      "0 to MaxKey",
 			lower:      bsontools.ToRawValue(0),
 			upper:      bsontools.ToRawValue(bson.MaxKey{}),
-			docsCount:  2,
-			mismatches: 2,
+			docsCount:  3,
+			mismatches: 3,
 		},
 		{
 			label:      "long 999 to MaxKey",
 			lower:      bsontools.ToRawValue(int64(999)),
 			upper:      bsontools.ToRawValue(bson.MaxKey{}),
-			docsCount:  1,
-			mismatches: 2,
+			docsCount:  2,
+			mismatches: 3,
 		},
 	}
 
@@ -1107,11 +1119,13 @@ func (suite *IntegrationTestSuite) TestGetPersistedNamespaceStatistics_Recheck()
 				Namespace:       "mydb.coll1",
 				TotalDocs:       1,
 				PartitionsAdded: 1,
+				TasksPending:    1,
 			},
 			{
 				Namespace:       "mydb.coll2",
 				TotalDocs:       1,
 				PartitionsAdded: 1,
+				TasksPending:    1,
 			},
 		},
 		stats,
@@ -1146,11 +1160,11 @@ func (suite *IntegrationTestSuite) TestGetNamespaceStatistics_Gen0() {
 
 	suite.Assert().Equal(
 		[]NamespaceStats{
-			{Namespace: task1.QueryFilter.Namespace},
-			{Namespace: task2.QueryFilter.Namespace},
+			{Namespace: task1.QueryFilter.Namespace, TasksPending: 1},
+			{Namespace: task2.QueryFilter.Namespace, TasksPending: 1},
 		},
 		stats,
-		"One stats struct for each namespace",
+		"One stats struct for each namespace; each collection task is pending",
 	)
 
 	// Now add document counts for each namespace.
@@ -1237,12 +1251,14 @@ func (suite *IntegrationTestSuite) TestGetNamespaceStatistics_Gen0() {
 				TotalDocs:       task1.DocumentsCount,
 				TotalBytes:      task1.SourceBytesCount,
 				PartitionsAdded: 2,
+				TasksPending:    2,
 			},
 			{
 				Namespace:       task2.QueryFilter.Namespace,
 				TotalDocs:       task2.DocumentsCount,
 				TotalBytes:      task2.SourceBytesCount,
 				PartitionsAdded: 2,
+				TasksPending:    2,
 			},
 		},
 		stats,
@@ -1266,12 +1282,14 @@ func (suite *IntegrationTestSuite) TestGetNamespaceStatistics_Gen0() {
 				TotalBytes:           task1.SourceBytesCount,
 				PartitionsAdded:      1,
 				PartitionsProcessing: 1,
+				TasksPending:         2,
 			},
 			{
 				Namespace:       task2.QueryFilter.Namespace,
 				TotalDocs:       task2.DocumentsCount,
 				TotalBytes:      task2.SourceBytesCount,
 				PartitionsAdded: 2,
+				TasksPending:    2,
 			},
 		},
 		stats,
@@ -1305,6 +1323,7 @@ func (suite *IntegrationTestSuite) TestGetNamespaceStatistics_Gen0() {
 				TotalBytes:           task1.SourceBytesCount,
 				PartitionsAdded:      1,
 				PartitionsProcessing: 1,
+				TasksPending:         2,
 			},
 			{
 				Namespace:      task2.QueryFilter.Namespace,
@@ -1318,6 +1337,52 @@ func (suite *IntegrationTestSuite) TestGetNamespaceStatistics_Gen0() {
 		stats,
 		"Stats after one namespace is finished",
 	)
+
+	compareStats, err := verifier.getComparisonStatistics(ctx, verifier.generation, false)
+	suite.Require().NoError(err)
+	suite.Assert().EqualValues(1, compareStats.completedNss, "finished namespace should be complete")
+
+	// A pending _id-partitioning task may yet create more partitions, so
+	// its namespace isn’t complete even if all of its existing partitions
+	// are done. The partitioning task shouldn’t affect partition, document,
+	// or byte counts.
+	_, err = verifier.ensurePartitionIDRangeTask(
+		ctx,
+		&partitions.Partition{
+			Ns: &partitions.Namespace{DB: "mydb", Coll: "coll2"},
+			Key: partitions.PartitionKey{
+				Lower: bsontools.ToRawValue(bson.MinKey{}),
+			},
+			Upper: bsontools.ToRawValue(bson.MaxKey{}),
+		},
+		nil,
+		"faux.dstnamespace",
+		bson.NewObjectID(),
+	)
+	suite.Require().NoError(err)
+
+	stats, err = verifier.GetPersistedNamespaceStatistics(ctx, verifier.generation)
+	suite.Require().NoError(err)
+
+	if suite.Assert().Len(stats, 2) {
+		suite.Assert().Equal(
+			NamespaceStats{
+				Namespace:      task2.QueryFilter.Namespace,
+				TotalDocs:      task2.DocumentsCount,
+				TotalBytes:     task2.SourceBytesCount,
+				PartitionsDone: 2,
+				DocsCompared:   task2.DocumentsCount,
+				BytesCompared:  task2.SourceBytesCount,
+				TasksPending:   1,
+			},
+			stats[1],
+			"Stats with a pending _id-partitioning task",
+		)
+	}
+
+	compareStats, err = verifier.getComparisonStatistics(ctx, verifier.generation, false)
+	suite.Require().NoError(err)
+	suite.Assert().Zero(compareStats.completedNss, "namespace with pending partitioning shouldn’t be complete")
 }
 
 func (suite *IntegrationTestSuite) TestFailedVerificationTaskInsertions() {
@@ -1584,17 +1649,15 @@ func TestVerifierCompareDocs(t *testing.T) {
 	makeDocBatchChannel := func(docs []bson.D) <-chan compare.ToComparatorMsg {
 		theChan := make(chan compare.ToComparatorMsg, 1)
 
-		theChan <- compare.ToComparatorMsg{
-			DocsWithTS: lo.Map(
-				docs,
-				func(doc bson.D, i int) compare.DocWithTS {
-					return compare.NewDocWithTSFromPool(
-						testutil.MustMarshal(doc),
-						bson.Timestamp{1, uint32(i)},
-					)
-				},
-			),
-		}
+		theChan <- compare.DocsToComparatorMsg(lo.Map(
+			docs,
+			func(doc bson.D, i int) compare.DocWithTS {
+				return compare.NewDocWithTSFromPool(
+					testutil.MustMarshal(doc),
+					bson.Timestamp{1, uint32(i)},
+				)
+			},
+		))
 
 		close(theChan)
 
@@ -1649,20 +1712,16 @@ func TestVerifierCompareDocs(t *testing.T) {
 
 						err := retry.New().WithCallback(
 							func(ctx context.Context, fi *retry.FuncInfo) error {
-								var err error
-
 								// This has to fit all of the reports.
 								reportsChan := make(chan DocCompareReport, 1_000)
 
-								err = verifier.compareDocsFromChannels(
+								finalReport, err := verifier.compareDocsFromChannels(
 									ctx,
 									0,
 									fi,
 									&fauxTask,
 									srcChannel,
 									dstChannel,
-									newReadProgress(),
-									newReadProgress(),
 									reportsChan,
 								)
 
@@ -1674,6 +1733,10 @@ func TestVerifierCompareDocs(t *testing.T) {
 										docCount += report.DocCount
 										byteCount += report.ByteCount
 									}
+
+									results = append(results, finalReport.Problems...)
+									docCount += finalReport.DocCount
+									byteCount += finalReport.ByteCount
 								}
 
 								return err
@@ -1985,7 +2048,10 @@ func (suite *IntegrationTestSuite) TestVerifierCompareMetadata() {
 	suite.Require().NoError(
 		verifier.verifyMetadataAndPartitionCollection(ctx, 1, task),
 	)
-	suite.Equal(tasks.Failed, task.Status)
+
+	// Cappedness doesn’t affect partitioning, so the data is still compared.
+	suite.Equal(tasks.MetadataMismatch, task.Status)
+
 	// Capped and size should differ
 	var wrongFields []string
 

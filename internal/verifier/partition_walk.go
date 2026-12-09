@@ -74,7 +74,7 @@ func (verifier *Verifier) createPartitionTasksWithIndexWalkRetryable(
 	srcNs := FullName(srcColl)
 	dstNs := FullName(verifier.dstClientCollection(task))
 
-	collBytes, docsCount, isCapped, err := partitions.GetSizeAndDocumentCount(
+	collBytes, docsCount, err := partitions.GetSizeAndDocumentCount(
 		ctx,
 		verifier.logger,
 		srcColl,
@@ -125,12 +125,6 @@ func (verifier *Verifier) createPartitionTasksWithIndexWalkRetryable(
 		return nil
 	}
 
-	if isCapped {
-		verifier.logger.Warn().
-			Str("namespace", srcNs).
-			Msg("Comparing a capped collection in _id order because the source lacks $natural ordering.")
-	}
-
 	docsPerPartition := docsPerPartitionFor(
 		collBytes,
 		docsCount,
@@ -139,7 +133,7 @@ func (verifier *Verifier) createPartitionTasksWithIndexWalkRetryable(
 
 	lowerBound := bsontools.ToRawValue(bson.MinKey{})
 
-	lowerBoundOpt, err := verifier.findLatestPartitionUpperBound(ctx, srcNs)
+	lowerBoundOpt, err := verifier.findLatestPartitionUpperBound(ctx, task.PrimaryKey)
 	if err != nil {
 		return 0, err
 	}

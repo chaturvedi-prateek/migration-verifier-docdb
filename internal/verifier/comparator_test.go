@@ -2,293 +2,328 @@ package verifier
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/10gen/migration-verifier/chanutil"
 	"github.com/10gen/migration-verifier/contextplus"
 	"github.com/10gen/migration-verifier/internal/testutil"
 	"github.com/10gen/migration-verifier/internal/verifier/compare"
 	"github.com/10gen/migration-verifier/internal/verifier/tasks"
+	"github.com/samber/lo"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
-func newTestComparator(
-	t *testing.T,
-	srcProgress, dstProgress *readProgress,
-	readTimeout time.Duration,
-) *comparator {
+// The comparator requires both sides to finish the same natural batch.
+func TestCompareDocsFromChannels_NaturalBatchNumbers(t *testing.T) {
 	verifier := NewVerifier(VerifierSettings{}, "stderr")
 	verifier.docCompareMethod = compare.Binary
 
-	task := &tasks.Task{
-		PrimaryKey: bson.NewObjectID(),
-		QueryFilter: tasks.QueryFilter{
-			Namespace: "testdb.testns",
+	task := tasks.Task{
+		PrimaryKey:  bson.NewObjectID(),
+		QueryFilter: tasks.QueryFilter{Namespace: "testdb.testns"},
+	}
+
+	// makeChannel returns a closed channel that holds one document and then
+	// a batch-done message with the given batch number.
+	makeChannel := func(batchNum compare.BatchDoneComparatorMsg) <-chan compare.ToComparatorMsg {
+		ch := make(chan compare.ToComparatorMsg, 2)
+
+		ch <- compare.DocsToComparatorMsg{
+			compare.NewDocWithTSFromPool(
+				testutil.MustMarshal(bson.D{{"_id", 1}}),
+				bson.Timestamp{T: 1},
+			),
+		}
+		ch <- batchNum
+		close(ch)
+
+		return ch
+	}
+
+	compareDocs := func(srcBatchNum, dstBatchNum compare.BatchDoneComparatorMsg) (DocCompareReport, error) {
+		return verifier.compareDocsFromChannels(
+			t.Context(),
+			0,
+			&testutil.MockSuccessNotifier{T: t},
+			&task,
+			makeChannel(srcBatchNum),
+			makeChannel(dstBatchNum),
+			make(chan DocCompareReport, 10),
+		)
+	}
+
+	t.Run("same batch", func(t *testing.T) {
+		report, err := compareDocs(0, 0)
+		require.NoError(t, err)
+
+		assert.Empty(t, report.Problems)
+		assert.EqualValues(t, 1, report.DocCount)
+	})
+
+	t.Run("different batches", func(t *testing.T) {
+		assert.Panics(
+			t,
+			func() { _, _ = compareDocs(0, 1) },
+			"the sides finished different batches, so we expect a panic",
+		)
+	})
+}
+
+// When one reader finishes a natural batch first, the comparator pauses it
+// until the other reader catches up, then resumes it for the next batch.
+// The channels are unbuffered, as in production, so a paused reader blocks
+// until the comparator reads from it again.
+func TestCompareDocsFromChannels_NaturalBatchCatchUp(t *testing.T) {
+	verifier := NewVerifier(VerifierSettings{}, "stderr")
+	verifier.docCompareMethod = compare.Binary
+
+	task := tasks.Task{
+		PrimaryKey:  bson.NewObjectID(),
+		QueryFilter: tasks.QueryFilter{Namespace: "testdb.testns"},
+	}
+
+	docs := func(ids ...int32) compare.ToComparatorMsg {
+		return compare.DocsToComparatorMsg(lo.Map(
+			ids,
+			func(id int32, i int) compare.DocWithTS {
+				return compare.NewDocWithTSFromPool(
+					testutil.MustMarshal(bson.D{{"_id", id}}),
+					bson.Timestamp{T: 1, I: uint32(i)},
+				)
+			},
+		))
+	}
+
+	cases := []struct {
+		label    string
+		src, dst []compare.ToComparatorMsg
+
+		// The IDs of the documents that should be reported, each once.
+		expectedProblemIDs []int64
+	}{
+		{
+			// A destination with the same _id on 2 shards returns a surplus
+			// copy, so the destination sends more payloads than the source.
+			label: "destination has more payloads",
+			src: []compare.ToComparatorMsg{
+				docs(1, 2, 3),
+				compare.BatchDoneComparatorMsg(0),
+				docs(4),
+				compare.BatchDoneComparatorMsg(1),
+			},
+			dst: []compare.ToComparatorMsg{
+				docs(1),
+				docs(2),
+				docs(3),
+				docs(2),
+				compare.BatchDoneComparatorMsg(0),
+				docs(4),
+				compare.BatchDoneComparatorMsg(1),
+			},
+			expectedProblemIDs: []int64{2},
+		},
+		{
+			// The destination lacks documents, so it sends fewer payloads.
+			label: "source has more payloads",
+			src: []compare.ToComparatorMsg{
+				docs(1),
+				docs(2),
+				docs(3),
+				compare.BatchDoneComparatorMsg(0),
+				docs(4),
+				compare.BatchDoneComparatorMsg(1),
+			},
+			dst: []compare.ToComparatorMsg{
+				docs(1),
+				compare.BatchDoneComparatorMsg(0),
+				docs(4),
+				compare.BatchDoneComparatorMsg(1),
+			},
+			expectedProblemIDs: []int64{2, 3},
 		},
 	}
 
-	c := newComparator(
-		verifier,
-		0,
-		&testutil.MockSuccessNotifier{T: t},
-		task,
-		srcProgress,
-		dstProgress,
-	)
-	c.readTimeout = readTimeout
-	c.stallCheckInterval = readTimeout / 10
+	for _, curCase := range cases {
+		t.Run(curCase.label, func(t *testing.T) {
+			// A stall fails the test quickly instead of hanging it.
+			ctx, cancel := contextplus.WithTimeoutCause(
+				t.Context(),
+				30*time.Second,
+				errors.New("comparison stalled"),
+			)
+			defer cancel()
 
-	return c
+			srcChannel := make(chan compare.ToComparatorMsg)
+			dstChannel := make(chan compare.ToComparatorMsg)
+
+			eg, egCtx := contextplus.ErrGroup(ctx)
+
+			sendAll := func(ch chan<- compare.ToComparatorMsg, msgs []compare.ToComparatorMsg) func() error {
+				return func() error {
+					defer close(ch)
+
+					for _, msg := range msgs {
+						if err := chanutil.WriteWithDoneCheck(egCtx, ch, msg); err != nil {
+							return err
+						}
+					}
+
+					return nil
+				}
+			}
+
+			eg.Go(sendAll(srcChannel, curCase.src))
+			eg.Go(sendAll(dstChannel, curCase.dst))
+
+			reportsChan := make(chan DocCompareReport, 10)
+
+			report, err := verifier.compareDocsFromChannels(
+				egCtx,
+				0,
+				&testutil.MockSuccessNotifier{T: t},
+				&task,
+				srcChannel,
+				dstChannel,
+				reportsChan,
+			)
+			require.NoError(t, err, "comparison should finish")
+
+			// The paused reader could send its next batch only if the
+			// comparator resumed reading from it.
+			require.NoError(t, eg.Wait(), "both readers should send everything")
+
+			close(reportsChan)
+			problems := report.Problems
+			for flushed := range reportsChan {
+				problems = append(problems, flushed.Problems...)
+			}
+
+			assert.EqualValues(t, 4, report.DocCount, "source documents compared")
+			assert.ElementsMatch(
+				t,
+				curCase.expectedProblemIDs,
+				lo.Map(problems, func(p compare.Result, _ int) int64 {
+					return p.ID.AsInt64()
+				}),
+				"each unmatched document is reported once",
+			)
+		})
+	}
 }
 
-func docMsg(docs ...bson.D) compare.ToComparatorMsg {
-	var msg compare.ToComparatorMsg
+// If one reader stops partway through a natural batch (e.g., because it
+// failed) while the comparator is waiting for that reader to finish the
+// batch that the other reader already finished, the comparator returns
+// rather than waiting forever.
+func TestCompareDocsFromChannels_ReaderStopsMidBatch(t *testing.T) {
+	verifier := NewVerifier(VerifierSettings{}, "stderr")
+	verifier.docCompareMethod = compare.Binary
 
-	for i, doc := range docs {
-		msg.DocsWithTS = append(
-			msg.DocsWithTS,
+	task := tasks.Task{
+		PrimaryKey:  bson.NewObjectID(),
+		QueryFilter: tasks.QueryFilter{Namespace: "testdb.testns"},
+	}
+
+	docs := func(id int32) compare.ToComparatorMsg {
+		return compare.DocsToComparatorMsg{
 			compare.NewDocWithTSFromPool(
-				testutil.MustMarshal(doc),
-				bson.Timestamp{T: 1, I: uint32(i)},
+				testutil.MustMarshal(bson.D{{"_id", id}}),
+				bson.Timestamp{T: 1},
 			),
-		)
-	}
-
-	return msg
-}
-
-// runComparator runs the comparator and fails the test if it doesn’t
-// return in time. The comparator must never block indefinitely.
-func runComparator(
-	t *testing.T,
-	c *comparator,
-	srcChannel, dstChannel <-chan compare.ToComparatorMsg,
-) error {
-	reportsChan := make(chan DocCompareReport, 100)
-	errChan := make(chan error, 1)
-
-	go func() {
-		errChan <- c.run(t.Context(), srcChannel, dstChannel, reportsChan)
-	}()
-
-	select {
-	case err := <-errChan:
-		return err
-	case <-time.After(10 * time.Second):
-		require.FailNow(t, "comparator did not return")
-		return nil
-	}
-}
-
-// A reader that makes no progress must cause the comparator to return an
-// error rather than wait forever.
-func TestComparatorFailsOnStalledReader(t *testing.T) {
-	srcProgress := newReadProgress()
-	dstProgress := newReadProgress()
-	c := newTestComparator(t, srcProgress, dstProgress, 200*time.Millisecond)
-
-	dstChannel := make(chan compare.ToComparatorMsg, 1)
-	dstChannel <- docMsg(bson.D{{"_id", 1}})
-	close(dstChannel)
-
-	// The source reader never sends anything and never reports progress.
-	srcChannel := make(chan compare.ToComparatorMsg)
-
-	err := runComparator(t, c, srcChannel, dstChannel)
-	require.ErrorIs(t, err, errReaderStalled)
-	require.ErrorContains(t, err, "source")
-}
-
-// A reader that is slow but keeps reporting progress must not be treated as
-// stalled, even when it takes longer than the read timeout to send a batch.
-func TestComparatorToleratesSlowReader(t *testing.T) {
-	srcProgress := newReadProgress()
-	dstProgress := newReadProgress()
-	readTimeout := 200 * time.Millisecond
-	c := newTestComparator(t, srcProgress, dstProgress, readTimeout)
-
-	srcChannel := make(chan compare.ToComparatorMsg)
-	dstChannel := make(chan compare.ToComparatorMsg, 1)
-	dstChannel <- docMsg(bson.D{{"_id", 1}})
-	close(dstChannel)
-
-	go func() {
-		defer close(srcChannel)
-
-		// Simulate a reader that receives documents from the server
-		// slowly, so its first batch takes several read timeouts.
-		deadline := time.Now().Add(5 * readTimeout)
-		for time.Now().Before(deadline) {
-			srcProgress.touch()
-			time.Sleep(readTimeout / 4)
 		}
-
-		select {
-		case srcChannel <- docMsg(bson.D{{"_id", 1}}):
-		case <-time.After(10 * time.Second):
-		}
-	}()
-
-	err := runComparator(t, c, srcChannel, dstChannel)
-	require.NoError(t, err)
-}
-
-// Time that the comparator spends not listening (e.g., comparing documents
-// or persisting results) must not count against a reader.
-func TestComparatorIgnoresTimeNotListening(t *testing.T) {
-	srcProgress := newReadProgress()
-	dstProgress := newReadProgress()
-	readTimeout := 200 * time.Millisecond
-	c := newTestComparator(t, srcProgress, dstProgress, readTimeout)
-
-	// Both readers last reported progress long ago, as if blocked on a
-	// comparator that was busy elsewhere.
-	srcProgress.last.Store(time.Now().Add(-time.Hour))
-	dstProgress.last.Store(time.Now().Add(-time.Hour))
-
-	srcChannel := make(chan compare.ToComparatorMsg, 1)
-	srcChannel <- docMsg(bson.D{{"_id", 1}})
-	close(srcChannel)
-
-	dstChannel := make(chan compare.ToComparatorMsg, 1)
-	dstChannel <- docMsg(bson.D{{"_id", 1}})
-	close(dstChannel)
-
-	err := runComparator(t, c, srcChannel, dstChannel)
-	require.NoError(t, err)
-}
-
-// The progress notifier must record progress and forward notifications.
-func TestProgressNotifier(t *testing.T) {
-	progress := newReadProgress()
-	progress.last.Store(time.Now().Add(-time.Hour))
-
-	inner := &testutil.MockSuccessNotifier{}
-	notifier := progressNotifier{inner, progress}
-
-	before := time.Now()
-	notifier.NoteSuccess("received %d documents", 3)
-
-	require.False(t, progress.lastProgress().Before(before), "progress should be recorded")
-	require.Equal(t, []string{"received 3 documents"}, inner.Messages())
-}
-
-// A canceled context must stop the comparator promptly.
-func TestComparatorStopsOnCancellation(t *testing.T) {
-	c := newTestComparator(t, newReadProgress(), newReadProgress(), time.Hour)
-
-	ctx, cancel := contextplus.WithCancelCause(t.Context())
-	cancel(context.Canceled)
-
-	errChan := make(chan error, 1)
-	go func() {
-		errChan <- c.run(
-			ctx,
-			make(chan compare.ToComparatorMsg),
-			make(chan compare.ToComparatorMsg),
-			make(chan DocCompareReport, 1),
-		)
-	}()
-
-	select {
-	case err := <-errChan:
-		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(10 * time.Second):
-		require.FailNow(t, "comparator did not return after cancellation")
 	}
-}
 
-// Waiting for source IDs follows source liveness, but running a destination
-// query must not borrow source progress.
-func TestDestinationProgressDependsOnSourceOnlyWhileWaitingForIDs(t *testing.T) {
-	srcProgress := newReadProgress()
-	dstProgress := newReadProgress()
-	dstProgress.inputProgress = srcProgress
-	notifier := progressNotifier{&testutil.MockSuccessNotifier{}, dstProgress}
-	c := newTestComparator(t, srcProgress, dstProgress, time.Minute)
-	old := time.Now().Add(-time.Hour)
-	dstProgress.last.Store(old)
+	// This reader finishes batch 0, then tries to send batch 1.
+	//
+	// The messages hold pooled documents, which the comparator releases, so
+	// each subtest needs its own.
+	finishingReader := func() []compare.ToComparatorMsg {
+		return []compare.ToComparatorMsg{
+			docs(1),
+			compare.BatchDoneComparatorMsg(0),
+			docs(2),
+			compare.BatchDoneComparatorMsg(1),
+		}
+	}
 
-	notifier.setWaitingForInput(true)
-	require.NoError(t, c.checkReaderStalled("destination", dstProgress, old))
+	// This reader stops before it finishes batch 0.
+	stoppingReader := func() []compare.ToComparatorMsg {
+		return []compare.ToComparatorMsg{
+			docs(1),
+		}
+	}
 
-	notifier.setWaitingForInput(false)
-	dstProgress.last.Store(old)
-	require.ErrorIs(t, c.checkReaderStalled("destination", dstProgress, old), errReaderStalled)
+	cases := []struct {
+		label    string
+		src, dst func() []compare.ToComparatorMsg
+	}{
+		{
+			label: "destination stops",
+			src:   finishingReader,
+			dst:   stoppingReader,
+		},
+		{
+			label: "source stops",
+			src:   stoppingReader,
+			dst:   finishingReader,
+		},
+	}
 
-	notifier.setWaitingForInput(true)
-	dstProgress.last.Store(old)
-	srcProgress.last.Store(old)
-	require.ErrorIs(t, c.checkReaderStalled("destination", dstProgress, old), errReaderStalled)
-}
+	for _, curCase := range cases {
+		t.Run(curCase.label, func(t *testing.T) {
+			// A stall fails the test quickly instead of hanging it.
+			stallErr := errors.New("comparison stalled")
+			ctx, cancel := contextplus.WithTimeoutCause(
+				t.Context(),
+				30*time.Second,
+				stallErr,
+			)
+			defer cancel()
 
-func TestComparatorWaitsForSourceIDsWhileSourceIsActive(t *testing.T) {
-	srcProgress := newReadProgress()
-	dstProgress := newReadProgress()
-	dstProgress.inputProgress = srcProgress
-	notifier := progressNotifier{&testutil.MockSuccessNotifier{}, dstProgress}
-	notifier.setWaitingForInput(true)
-	c := newTestComparator(t, srcProgress, dstProgress, 200*time.Millisecond)
-	srcChannel := make(chan compare.ToComparatorMsg)
-	dstChannel := make(chan compare.ToComparatorMsg)
-	done := make(chan struct{})
+			// Unbuffered, as in production.
+			srcChannel := make(chan compare.ToComparatorMsg)
+			dstChannel := make(chan compare.ToComparatorMsg)
 
-	go func() {
-		defer close(done)
-		defer close(srcChannel)
-		defer close(dstChannel)
-		ticker := time.NewTicker(c.readTimeout / 4)
-		defer ticker.Stop()
-		ready := time.NewTimer(3 * c.readTimeout)
-		defer ready.Stop()
-		for {
-			select {
-			case <-t.Context().Done():
-				return
-			case <-ticker.C:
-				srcProgress.touch()
-			case <-ready.C:
-				// The empty batch represents the first completed source read;
-				// no data has to be pooled for this channel-liveness test.
-				select {
-				case srcChannel <- compare.ToComparatorMsg{}:
-				case <-t.Context().Done():
-					return
+			eg, egCtx := contextplus.ErrGroup(ctx)
+
+			sendAll := func(ch chan<- compare.ToComparatorMsg, msgs []compare.ToComparatorMsg) func() error {
+				return func() error {
+					defer close(ch)
+
+					for _, msg := range msgs {
+						if err := chanutil.WriteWithDoneCheck(egCtx, ch, msg); err != nil {
+							return err
+						}
+					}
+
+					return nil
 				}
-				notifier.NoteSuccess("received source IDs")
-				notifier.setWaitingForInput(false)
-				select {
-				case dstChannel <- compare.ToComparatorMsg{}:
-				case <-t.Context().Done():
-				}
-				return
 			}
-		}
-	}()
 
-	require.NoError(t, runComparator(t, c, srcChannel, dstChannel))
-	<-done
-}
+			eg.Go(sendAll(srcChannel, curCase.src()))
+			eg.Go(sendAll(dstChannel, curCase.dst()))
 
-func TestComparatorFailsOnDestinationOrBothReadersStalling(t *testing.T) {
-	for _, both := range []bool{false, true} {
-		name := "destination"
-		if both {
-			name = "both"
-		}
-		t.Run(name, func(t *testing.T) {
-			c := newTestComparator(t, newReadProgress(), newReadProgress(), 200*time.Millisecond)
-			srcChannel := make(chan compare.ToComparatorMsg, 1)
-			if !both {
-				srcChannel <- compare.ToComparatorMsg{}
-				close(srcChannel)
-			}
-			err := runComparator(t, c, srcChannel, make(chan compare.ToComparatorMsg))
-			require.ErrorIs(t, err, errReaderStalled)
-			if !both {
-				require.ErrorContains(t, err, "destination")
-			}
+			_, err := verifier.compareDocsFromChannels(
+				ctx,
+				0,
+				&testutil.MockSuccessNotifier{T: t},
+				&task,
+				srcChannel,
+				dstChannel,
+				make(chan DocCompareReport, 10),
+			)
+			require.NoError(t, err, "comparison should end")
+			require.NoError(t, context.Cause(ctx), "comparison should end before the timeout")
+
+			// The finishing reader is still trying to send its next batch,
+			// which nothing will read. In production the retryer cancels
+			// the context; we do likewise.
+			cancel()
+			assert.ErrorIs(t, eg.Wait(), context.Canceled)
 		})
 	}
 }

@@ -344,7 +344,7 @@ unaffected. When set, a corresponding entry is added to `notes`.
 | `--dstURI <URI>`                        | destination Host URI for migration verification (required)                                                                                                      |
 | `--metaURI <URI>`                       | host URI for storing migration verification metadata (default: same as `--dstURI`)                                                                                                 |
 | `--serverPort <port>`                   | port for the control web server (default: 27020)                                                                                                                                            |
-| `--logPath <path>`                      | logging file path (default: "stdout")                                                                                                                                                       |
+| `--logDir <directory>`                  | directory for the log file (migration-verifier.log), or "stdout" or "stderr" (default: "stdout"). `--logPath` is a deprecated name for this flag.                                          |
 | `--numWorkers <number>`                 | number of worker threads to use for verification (default: 10)                                                                                                                              |
 | `--generationPauseDelay <milliseconds>` | milliseconds to wait between generations of rechecking, allowing for more time to turn off writes (default: 1000)                                                                           |
 | `--workerSleepDelay <milliseconds>`     | milliseconds workers sleep while waiting for work (default: 1000)                                                                                                                           |
@@ -551,7 +551,9 @@ differing content) appear in `/docMismatches`; namespace-level mismatches
 
 # Resumability
 
-The migration-verifier periodically persists its change stream’s resume token so that, in the event of a catastrophic failure (e.g., memory exhaustion), when restarted the verifier will receive any change events that happened while the verifier was down.
+migration-verifier will, upon restart, resume with minimal loss of progress.
+
+The only exception to this is that, when the source is 4.2 or earlier, $natural scans are not resumable (see [MongoDB 4.2 & Earlier](#mongodb-4.2-&-earlier) for more details).
 
 # Performance
 
@@ -935,3 +937,5 @@ NB: Given bucket documents’ size, hashed document comparison can be especially
 - Amazon DocumentDB sources carry additional limitations; see [Amazon DocumentDB sources](#amazon-documentdb-sources).
 
 - The verifier cannot verify time-series collections under namespace filtering.
+
+- Verification of capped collections considers document content but not insertion order.

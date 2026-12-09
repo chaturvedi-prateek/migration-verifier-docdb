@@ -9,6 +9,7 @@ package verifier
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/10gen/migration-verifier/internal/verifier/tasks"
 	"github.com/mongodb-labs/migration-tools/option"
 	"github.com/pkg/errors"
+	"github.com/samber/lo"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -162,6 +164,22 @@ func (verifier *Verifier) InsertPartitionVerificationTask(
 	shardKeys []string,
 	dstNamespace string,
 ) (*tasks.Task, error) {
+	return verifier.insertPartitionVerificationTask(
+		ctx,
+		partition,
+		shardKeys,
+		dstNamespace,
+		option.None[bson.ObjectID](),
+	)
+}
+
+func (verifier *Verifier) insertPartitionVerificationTask(
+	ctx context.Context,
+	partition *partitions.Partition,
+	shardKeys []string,
+	dstNamespace string,
+	parentTaskID option.Option[bson.ObjectID],
+) (*tasks.Task, error) {
 	srcNamespace := strings.Join([]string{partition.Ns.DB, partition.Ns.Coll}, ".")
 
 	task := tasks.Task{
@@ -175,6 +193,7 @@ func (verifier *Verifier) InsertPartitionVerificationTask(
 			Namespace: srcNamespace,
 			To:        dstNamespace,
 		},
+		ParentTaskID: parentTaskID,
 	}
 
 	err := retry.New().WithCallback(
@@ -192,12 +211,84 @@ func (verifier *Verifier) InsertPartitionVerificationTask(
 	return &task, err
 }
 
+// ensurePartitionIDRangeTask creates (or reuses) a generation-0 task to
+// partition the given namespace’s _id range. The range is stored in the task’s
+// partition. parentTaskID is the task that creates this task: the collection
+// task, or the partitionIDRange task whose split creates this task.
+//
+// If a task with the same parent & lower bound already exists, this does
+// nothing. That makes it safe to call this more than once for the same range
+// (e.g., if a collection task is retried or a split is interrupted).
+//
+// This returns the persisted task. The task may already exist, in which the
+// returned task’s upper bound may differ from idRange’s.
+func (verifier *Verifier) ensurePartitionIDRangeTask(
+	ctx context.Context,
+	idRange *partitions.Partition,
+	shardKeys []string,
+	dstNamespace string,
+	parentTaskID bson.ObjectID,
+) (tasks.Task, error) {
+	lo.Assertf(
+		verifier.generation == 0,
+		"%#q tasks are only for generation 0, not %d",
+		tasks.PartitionIDRange,
+		verifier.generation,
+	)
+
+	srcNamespace := idRange.Ns.String()
+
+	task := tasks.Task{
+		PrimaryKey: bson.NewObjectID(),
+		Generation: verifier.generation,
+		Status:     tasks.Added,
+		Type:       tasks.PartitionIDRange,
+		QueryFilter: tasks.QueryFilter{
+			Partition: idRange,
+			ShardKeys: shardKeys,
+			Namespace: srcNamespace,
+			To:        dstNamespace,
+		},
+		ParentTaskID: option.Some(parentTaskID),
+	}
+
+	var persisted tasks.Task
+
+	err := retry.New().WithCallback(
+		func(ctx context.Context, _ *retry.FuncInfo) error {
+			return verifier.verificationTaskCollection().FindOneAndUpdate(
+				ctx,
+				// NB: The parent_task_id index serves this query.
+				bson.D{
+					{"parent_task_id", parentTaskID},
+					{"type", task.Type},
+					{"query_filter.partition._id.lowerBound", idRange.Key.Lower},
+				},
+				bson.D{
+					{"$setOnInsert", task},
+				},
+				options.FindOneAndUpdate().
+					SetUpsert(true).
+					SetReturnDocument(options.After),
+			).Decode(&persisted)
+		},
+		"persisting %#q task for %#q (%v to %v)",
+		task.Type,
+		srcNamespace,
+		idRange.Key.Lower,
+		idRange.Upper,
+	).Run(ctx, verifier.logger)
+
+	return persisted, err
+}
+
 func (verifier *Verifier) createDocumentRecheckTask(
 	ids []bson.RawValue,
 	firstMismatchTime map[int32]bson.DateTime,
 	srcTimestamp option.Option[bson.Timestamp],
 	dstTimestamp option.Option[bson.Timestamp],
 	srcNamespace string,
+	shardKeys []string,
 ) (*tasks.Task, error) {
 	dstNamespace := srcNamespace
 	if verifier.nsMap.Len() != 0 {
@@ -217,6 +308,7 @@ func (verifier *Verifier) createDocumentRecheckTask(
 		QueryFilter: tasks.QueryFilter{
 			Namespace: srcNamespace,
 			To:        dstNamespace,
+			ShardKeys: shardKeys,
 		},
 		DocumentsCount:    types.DocumentCount(len(ids)),
 		FirstMismatchTime: firstMismatchTime,
@@ -242,38 +334,32 @@ func (verifier *Verifier) insertDocumentRecheckTasks(
 	return err
 }
 
+// FindNextVerifyTaskAndUpdate claims the current generation’s next available
+// task. It claims tasks.PriorityTypes first, in that order, and other
+// (non-primary) types only when no priority task is available.
 func (verifier *Verifier) FindNextVerifyTaskAndUpdate(
 	ctx context.Context,
 ) (option.Option[tasks.Task], error) {
-	task := &tasks.Task{}
+	var taskOpt option.Option[tasks.Task]
 
 	err := retry.New().WithCallback(
 		func(ctx context.Context, _ *retry.FuncInfo) error {
-			err := verifier.verificationTaskCollection().FindOneAndUpdate(
+			var err error
+
+			taskOpt, err = verifier.claimTask(
 				ctx,
-				bson.M{
-					"$and": []bson.M{
-						{"generation": verifier.generation},
-						{"type": bson.M{"$ne": tasks.Primary}},
-						{"status": tasks.Added},
-					},
-				},
-				bson.M{
-					"$set": bson.M{
-						"status":     tasks.Processing,
-						"begin_time": time.Now(),
-					},
-				},
-				options.FindOneAndUpdate().
-					SetReturnDocument(options.After).
-					SetSort(bson.M{"type": 1}),
-			).Decode(task)
-			if err != nil {
-				task = nil
-				if errors.Is(err, mongo.ErrNoDocuments) {
-					err = nil
-				}
+				bson.D{{"$in", tasks.PriorityTypes}},
+				option.Some(bson.D{{"type", 1}}),
+			)
+			if err != nil || taskOpt.IsSome() {
+				return err
 			}
+
+			taskOpt, err = verifier.claimTask(
+				ctx,
+				bson.D{{"$nin", append(slices.Clone(tasks.PriorityTypes), tasks.Primary)}},
+				option.None[bson.D](),
+			)
 
 			return err
 		},
@@ -281,11 +367,52 @@ func (verifier *Verifier) FindNextVerifyTaskAndUpdate(
 		verifier.generation,
 	).Run(ctx, verifier.logger)
 
-	return option.FromPointer(task), err
+	return taskOpt, err
+}
+
+func (verifier *Verifier) claimTask(
+	ctx context.Context,
+	typeFilter bson.D,
+	sortOpt option.Option[bson.D],
+) (option.Option[tasks.Task], error) {
+	opts := options.FindOneAndUpdate().SetReturnDocument(options.After)
+	if sort, hasSort := sortOpt.Get(); hasSort {
+		opts.SetSort(sort)
+	}
+
+	var task tasks.Task
+
+	err := verifier.verificationTaskCollection().FindOneAndUpdate(
+		ctx,
+		bson.D{
+			{"generation", verifier.generation},
+			{"type", typeFilter},
+			{"status", tasks.Added},
+		},
+		bson.D{
+			{"$set", bson.D{
+				{"status", tasks.Processing},
+				{"begin_time", time.Now()},
+			}},
+		},
+		opts,
+	).Decode(&task)
+
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return option.None[tasks.Task](), nil
+	}
+
+	if err != nil {
+		return option.None[tasks.Task](), err
+	}
+
+	return option.Some(task), nil
 }
 
 func (verifier *Verifier) UpdateVerificationTask(ctx context.Context, task *tasks.Task) error {
-	return retry.New().WithCallback(
+	start := time.Now()
+
+	err := retry.New().WithCallback(
 		func(ctx context.Context, _ *retry.FuncInfo) error {
 			result, err := verifier.verificationTaskCollection().UpdateOne(
 				ctx,
@@ -315,6 +442,13 @@ func (verifier *Verifier) UpdateVerificationTask(ctx context.Context, task *task
 		task.PrimaryKey,
 		task.QueryFilter.Namespace,
 	).Run(ctx, verifier.logger)
+	if err != nil {
+		return err
+	}
+
+	verifier.getMetrics().recordTaskUpdateDuration(ctx, time.Since(start))
+
+	return nil
 }
 
 func (verifier *Verifier) CreatePrimaryTaskIfNeeded(ctx context.Context) (bool, error) {

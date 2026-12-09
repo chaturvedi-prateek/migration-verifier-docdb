@@ -33,13 +33,7 @@ import (
 )
 
 const (
-	// The comparator fails a task if a reader it is waiting on makes no
-	// progress (receives no documents and sends none) for this long. A slow
-	// reader that keeps receiving documents is not considered stalled.
 	readTimeout = 10 * time.Minute
-
-	// How often the comparator checks for a stalled reader while waiting.
-	stallCheckInterval = 10 * time.Second
 
 	// Every (this many) docs, add stats to the doc & byte count histories.
 	comparisonHistoryThreshold = 500
@@ -65,9 +59,42 @@ func (verifier *Verifier) FetchAndCompareDocuments(
 	workerNum int,
 	task *tasks.Task,
 ) <-chan mo.Result[DocCompareReport] {
+	return verifier.fetchAndCompareDocuments(
+		givenCtx,
+		workerNum,
+		task,
+		verifier.getFetcherChannelsAndCallbacks,
+		func() {},
+	)
+}
+
+type fetchersGetter func(*tasks.Task) (
+	<-chan compare.ToComparatorMsg,
+	<-chan compare.ToComparatorMsg,
+	func(context.Context, retry.SuccessNotifier) error,
+	func(context.Context, retry.SuccessNotifier) error,
+	error,
+)
+
+// fetchAndCompareDocuments implements FetchAndCompareDocuments. Tests use it
+// to inject readers. onComparatorExit runs at the end of each attempt’s
+// comparator callback, after any reports it sent have reached the results
+// channel.
+func (verifier *Verifier) fetchAndCompareDocuments(
+	givenCtx context.Context,
+	workerNum int,
+	task *tasks.Task,
+	getFetchers fetchersGetter,
+	onComparatorExit func(),
+) <-chan mo.Result[DocCompareReport] {
 	var srcChannel, dstChannel <-chan compare.ToComparatorMsg
 	var readSrcCallback, readDstCallback func(context.Context, retry.SuccessNotifier) error
-	var srcProgress, dstProgress *readProgress
+
+	// The final report goes to the consumer only once the retryer succeeds.
+	// If it went out from within a retried attempt, a failed attempt (e.g.,
+	// one whose reader closed its channel after a transient error) could send
+	// a final report that the consumer would mistake for the task’s completion.
+	var finalReport option.Option[DocCompareReport]
 
 	retryer := retry.New().WithDescription(
 		"comparing task %v's documents (namespace: %s)",
@@ -84,31 +111,31 @@ func (verifier *Verifier) FetchAndCompareDocuments(
 			WithBefore(func() error {
 				var err error
 
-				srcProgress = newReadProgress()
-				dstProgress = newReadProgress()
-				if task.QueryFilter.Partition != nil && task.QueryFilter.Partition.Natural {
-					dstProgress.inputProgress = srcProgress
-				}
+				finalReport = option.None[DocCompareReport]()
 
-				srcChannel, dstChannel, readSrcCallback, readDstCallback, err = verifier.getFetcherChannelsAndCallbacks(task)
+				srcChannel, dstChannel, readSrcCallback, readDstCallback, err = getFetchers(task)
 
 				return err
 			}).
 			WithErrorCodes(util.CursorKilledErrCode).
 			WithCallback(
 				func(ctx context.Context, fi *retry.FuncInfo) error {
-					return readSrcCallback(ctx, progressNotifier{fi, srcProgress})
+					return readSrcCallback(ctx, fi)
 				},
 				"reading from source",
 			).
 			WithCallback(
 				func(ctx context.Context, fi *retry.FuncInfo) error {
-					return readDstCallback(ctx, progressNotifier{fi, dstProgress})
+					return readDstCallback(ctx, fi)
 				},
 				"reading from destination",
 			).
 			WithCallback(
 				func(ctx context.Context, fi *retry.FuncInfo) error {
+					// NB: This defer must precede the canceler’s so that it
+					// runs after the canceler has drained the reports.
+					defer onComparatorExit()
+
 					reportChan, canceler := chanutil.StartIngestMap(
 						ctx,
 						resultsChan,
@@ -119,20 +146,26 @@ func (verifier *Verifier) FetchAndCompareDocuments(
 						_ = canceler(ctx)
 					}()
 
-					return verifier.compareDocsFromChannels(
+					report, err := verifier.compareDocsFromChannels(
 						ctx,
 						workerNum,
 						fi,
 						task,
 						srcChannel,
 						dstChannel,
-						srcProgress,
-						dstProgress,
 						reportChan,
 					)
+					if err != nil {
+						return err
+					}
+
+					finalReport = option.Some(report)
+
+					return nil
 				},
 				"comparing documents",
 			).Run(givenCtx, verifier.logger)
+
 		if err != nil {
 			writeErr := chanutil.WriteWithDoneCheck(
 				givenCtx,
@@ -148,6 +181,13 @@ func (verifier *Verifier) FetchAndCompareDocuments(
 
 			return
 		}
+
+		report, has := finalReport.Get()
+		lo.Assertf(has, "successful comparison should yield a final report")
+
+		// This fails only if givenCtx is done, in which case nothing is
+		// reading the report anyway.
+		_ = chanutil.WriteWithDoneCheck(givenCtx, resultsChan, mo.Ok(report))
 	}()
 
 	return resultsChan
@@ -176,48 +216,34 @@ func (verifier *Verifier) NoteCompareOfOptime(
 	})
 }
 
+// This returns its final report. The caller MUST send it to the channel
+// once all channels have finished successfully.
 func (verifier *Verifier) compareDocsFromChannels(
 	ctx context.Context,
 	workerNum int,
 	fi retry.SuccessNotifier,
 	task *tasks.Task,
 	srcChannel, dstChannel <-chan compare.ToComparatorMsg,
-	srcProgress, dstProgress *readProgress,
 	reportsChan chan<- DocCompareReport,
-) error {
+) (DocCompareReport, error) {
 	// 1. Initialize State
-	c := newComparator(verifier, workerNum, fi, task, srcProgress, dstProgress)
-
-	return c.run(ctx, srcChannel, dstChannel, reportsChan)
-}
-
-// run reads and compares documents from the given channels until both are
-// closed, then flushes any remaining problems.
-func (c *comparator) run(
-	ctx context.Context,
-	srcChannel, dstChannel <-chan compare.ToComparatorMsg,
-	reportsChan chan<- DocCompareReport,
-) error {
-	verifier := c.verifier
-	task := c.task
-	workerNum := c.workerNum
+	c := newComparator(verifier, workerNum, fi, task)
+	defer c.readTimer.Stop()
 
 	verifier.docsComparedHistory.Add(0)
 	verifier.bytesComparedHistory.Add(0)
 
 	// 2. Stream Processing Loop
 	for c.stillReading() {
-		srcBatch, dstBatch, dstCursorDone, err := c.readBatches(ctx, srcChannel, dstChannel)
+		srcBatch, dstBatch, naturalBatchDone, err := c.readBatches(ctx, srcChannel, dstChannel)
 		if err != nil {
-			return err
+			return DocCompareReport{}, err
 		}
 
-		// NB: This MUST precede the actual comparison because any dst documents
-		// will be from the next dst cursor.
-		if dstCursorDone {
+		if naturalBatchDone {
 			whyFlush, err := c.flushIfNeeded(ctx, reportsChan)
 			if err != nil {
-				return errors.Wrapf(err, "flushing problems")
+				return DocCompareReport{}, errors.Wrapf(err, "flushing problems")
 			}
 
 			if reason, has := whyFlush.Get(); has {
@@ -237,7 +263,7 @@ func (c *comparator) run(
 				srcBatch = srcBatch[1:]
 
 				if err := c.processSingleDoc(doc, true); err != nil {
-					return errors.Wrapf(
+					return DocCompareReport{}, errors.Wrapf(
 						err, "comparer thread failed to handle %#q's source doc (task: %s) with ID %v",
 						c.namespace, task.PrimaryKey, doc.Doc.Lookup("_id"),
 					)
@@ -249,7 +275,7 @@ func (c *comparator) run(
 				dstBatch = dstBatch[1:]
 
 				if err := c.processSingleDoc(doc, false); err != nil {
-					return errors.Wrapf(
+					return DocCompareReport{}, errors.Wrapf(
 						err, "comparer thread failed to handle %#q's destination doc (task: %s) with ID %v",
 						c.namespace, task.PrimaryKey, doc.Doc.Lookup("_id"),
 					)
@@ -258,7 +284,7 @@ func (c *comparator) run(
 		}
 	}
 
-	return c.flush(ctx, reportsChan)
+	return c.takeReport(), nil
 }
 
 func createMismatchTimes(firstDateTime option.Option[bson.DateTime]) recheck.MismatchHistory {
@@ -313,7 +339,7 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForNaturalPartition(
 	srcToCompareChannel := make(chan compare.ToComparatorMsg)
 	dstToCompareChannel := make(chan compare.ToComparatorMsg)
 
-	srcToDstChannel := make(chan []compare.DocID, 1_000)
+	srcToDstChannel := make(chan compare.NaturalSrcToDstMsg, 1_000)
 
 	// Read documents between the lower & upper bounds. Since we can’t actually
 	// query the server that way, though, we subtract the record IDs & set that
@@ -322,6 +348,10 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForNaturalPartition(
 	// is redundant comparisons, which is OK. (Hopefully there won’t be too-too
 	// many of those.)
 	readSrcCallback := func(ctx context.Context, state retry.SuccessNotifier) error {
+		// The retryer calls this callback exactly once per attempt, so this
+		// closes each attempt’s client.
+		defer mmongo.DisconnectOrWarn(ctx, verifier.logger, client)
+
 		return compare.ReadNaturalPartitionFromSource(
 			ctx,
 			verifier.logger,
@@ -333,6 +363,7 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForNaturalPartition(
 			verifier.docCompareMethod,
 			srcToCompareChannel,
 			srcToDstChannel,
+			verifier.createReaderMetrics(src, verifier.srcClientCollection(task)),
 		)
 	}
 
@@ -351,9 +382,7 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForNaturalPartition(
 			close(dstToCompareChannel)
 		}()
 
-		sess, err := verifier.dstClient.StartSession(
-			sessionOptsForFlavor(verifier.dstClusterInfo.Flavor),
-		)
+		sess, err := verifier.dstClient.StartSession()
 		if err != nil {
 			return errors.Wrapf(err, "starting session")
 		}
@@ -362,23 +391,20 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForNaturalPartition(
 		sctx := mongo.NewSessionContext(ctx, sess)
 
 		coll := verifier.dstClientCollection(task)
+		readerMetrics := verifier.createReaderMetrics(dst, coll)
 
 		for {
-			if notifier, ok := state.(inputWaitNotifier); ok {
-				notifier.setWaitingForInput(true)
-			}
-			docIDsOpt, err := chanutil.ReadWithDoneCheck(sctx, srcToDstChannel)
-			if notifier, ok := state.(inputWaitNotifier); ok {
-				notifier.setWaitingForInput(false)
-			}
+			idBatchOpt, err := chanutil.ReadWithDoneCheck(sctx, srcToDstChannel)
 			if err != nil {
 				return err
 			}
-			docIDs, isOpen := docIDsOpt.Get()
+			idBatch, isOpen := idBatchOpt.Get()
 			if !isOpen {
 				state.NoteSuccess("saw channel from source closed")
 				break
 			}
+
+			docIDs := idBatch.IDs
 
 			state.NoteSuccess("received %d doc IDs from source to fetch", len(docIDs))
 
@@ -405,6 +431,10 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForNaturalPartition(
 				&dupeTask,
 				option.None[*readpref.ReadPref](),
 			)
+			readTimer := compare.NewBatchReadTimer(
+				readerMetrics,
+				time.Since(cursorStartTime),
+			)
 
 			for _, id := range docIDs {
 				id.PutInPool()
@@ -421,12 +451,13 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForNaturalPartition(
 				Int("idsInQuery", len(docIDs)).
 				Msg("Iterating dst cursor.")
 
-			dstDocsFound, err := iterateCursorToChannel(
+			dstDocsFound, err := iterateCursorToComparator(
 				sctx,
 				state,
 				theCursor,
 				dstToCompareChannel,
-				verifier.dstClusterInfo.Flavor,
+				readTimer,
+				readerMetrics,
 			)
 			if err != nil {
 				return errors.Wrap(
@@ -435,82 +466,23 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForNaturalPartition(
 				)
 			}
 
+			err = compare.SendToComparator(
+				sctx,
+				readerMetrics,
+				dstToCompareChannel,
+				// Echo the source’s batch number so the comparator can check
+				// that both sides finished the same batch.
+				compare.ToComparatorMsg(compare.BatchDoneComparatorMsg(idBatch.BatchNum)),
+			)
+			if err != nil {
+				return errors.Wrapf(err, "sending batch-done message (batch %d) to compare thread", idBatch.BatchNum)
+			}
+
 			verifier.logger.Trace().
 				Any("task", task.PrimaryKey).
 				Int("docsFound", dstDocsFound).
 				Stringer("elapsed", time.Since(cursorStartTime)).
 				Msg("Done iterating dst cursor.")
-
-			// The compare thread, to prevent OOMs, always reads documents
-			// from the src & dst together. It only stops listening on one
-			// side or the other when the channel closes. This is fine for
-			// ID-partitioned verification because there is exactly 1 query
-			// per partition & cluster.
-			//
-			// With natural partitioning, though, the destination runs
-			// a separate query for each document batch from the source.
-			// So if there are missing documents on the destination, we’ll
-			// block the compare thread unless the destination “compensates”
-			// by sending dummy values. We do that here.
-			missingDocsCount := len(docIDs) - dstDocsFound
-
-			lo.Assertf(
-				missingDocsCount >= 0,
-				"dest docs (%d) must be <= source docs (%d)",
-				dstDocsFound,
-				len(docIDs),
-			)
-
-			if missingDocsCount > 0 {
-				verifier.logger.Trace().
-					Any("task", task.PrimaryKey).
-					Int("count", missingDocsCount).
-					Msg("Sending dummy dst docs to compare thread.")
-			}
-
-			// Reader threads send documents to the comparator in slices rather
-			// than individually. We could send 1 slice per document, but if
-			// there are 1,000 documents missing then we’re sending 1,000
-			// messages, which is a bit unideal. We thus optimize by sending
-			// only as many dummy messages as we need to unblock the comparator.
-			srcBatchesSent := compare.ToComparatorBatchCount(len(docIDs))
-			dstBatchesSent := compare.ToComparatorBatchCount(dstDocsFound)
-
-			for i := range srcBatchesSent - dstBatchesSent {
-				err := chanutil.WriteWithDoneCheck(
-					ctx,
-					dstToCompareChannel,
-					compare.ToComparatorMsg{
-						Type: compare.MsgTypePadding,
-					},
-				)
-				if err != nil {
-					return errors.Wrapf(err, "sending dummy doc %d of %d dst->compare", 1+i, missingDocsCount)
-				}
-
-				state.NoteSuccess(
-					"sent dummy doc #%d of %d to compare thread",
-					1+i,
-					missingDocsCount,
-				)
-			}
-
-			// We send one more to tell the comparator that any mismatches
-			// seen heretofore are “real” and should trigger persistence.
-			//
-			// NB: This has to be a dedicated message rather than a flag
-			// attached to documents. This is because because there might be
-			// no documents.
-			err = chanutil.WriteWithDoneCheck(
-				ctx,
-				dstToCompareChannel,
-				compare.ToComparatorMsg{
-					Type: compare.MsgTypeCursorDone,
-				},
-			)
-			if err != nil {
-				return errors.Wrap(err, "sending cursor-done msg dst->compare")
-			}
 		}
 
 		return nil
@@ -536,15 +508,15 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForIDPartition(
 		//
 		// Ideally the driver would just expose the individual server responses’
 		// cluster times, but alas.
-		sess, err := verifier.srcClient.StartSession(
-			sessionOptsForFlavor(verifier.srcClusterInfo.Flavor),
-		)
+		sess, err := verifier.srcClient.StartSession()
 		if err != nil {
 			return errors.Wrapf(err, "starting session")
 		}
-
 		defer sess.EndSession(ctx)
+
 		sctx := mongo.NewSessionContext(ctx, sess)
+
+		openStart := time.Now()
 
 		theCursor, err := verifier.getDocumentsCursor(
 			sctx,
@@ -554,17 +526,22 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForIDPartition(
 			task,
 			option.IfNotZero(verifier.readPreference),
 		)
+		readerMetrics := verifier.createReaderMetrics(src, verifier.srcClientCollection(task))
+		readTimer := compare.NewBatchReadTimer(
+			readerMetrics,
+			time.Since(openStart),
+		)
 
 		if err == nil {
-			defer theCursor.Close(ctx)
 			state.NoteSuccess("opened src find cursor")
 
-			_, err = iterateCursorToChannel(
+			_, err = iterateCursorToComparator(
 				sctx,
 				state,
 				theCursor,
 				srcChannel,
-				verifier.srcClusterInfo.Flavor,
+				readTimer,
+				readerMetrics,
 			)
 
 			err = errors.Wrap(
@@ -584,15 +561,15 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForIDPartition(
 	}
 
 	readDstCallback := func(ctx context.Context, state retry.SuccessNotifier) error {
-		sess, err := verifier.dstClient.StartSession(
-			sessionOptsForFlavor(verifier.dstClusterInfo.Flavor),
-		)
+		sess, err := verifier.dstClient.StartSession()
 		if err != nil {
 			return errors.Wrapf(err, "starting session")
 		}
-
 		defer sess.EndSession(ctx)
+
 		sctx := mongo.NewSessionContext(ctx, sess)
+
+		openStart := time.Now()
 
 		theCursor, err := verifier.getDocumentsCursor(
 			sctx,
@@ -602,17 +579,22 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForIDPartition(
 			task,
 			option.None[*readpref.ReadPref](),
 		)
+		readerMetrics := verifier.createReaderMetrics(dst, verifier.dstClientCollection(task))
+		readTimer := compare.NewBatchReadTimer(
+			readerMetrics,
+			time.Since(openStart),
+		)
 
 		if err == nil {
-			defer theCursor.Close(ctx)
 			state.NoteSuccess("opened dst find cursor")
 
-			_, err = iterateCursorToChannel(
+			_, err = iterateCursorToComparator(
 				sctx,
 				state,
 				theCursor,
 				dstChannel,
-				verifier.dstClusterInfo.Flavor,
+				readTimer,
+				readerMetrics,
 			)
 			err = errors.Wrap(
 				err,
@@ -633,15 +615,21 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForIDPartition(
 	return srcChannel, dstChannel, readSrcCallback, readDstCallback
 }
 
-// iterateCursorToChannel returns the # of documents sent to the channel.
+// iterateCursorToComparator reads the given cursor & sends its payloads to
+// the comparator.
+//
+// This returns the # of documents sent to the channel.
+// readTimer advances the cursor and measures its batches. If metrics is
+// non-nil, it receives how long each send to writer waited.
 //
 // NB: This DOES NOT close the given channel.
-func iterateCursorToChannel(
+func iterateCursorToComparator(
 	sctx context.Context,
 	state retry.SuccessNotifier,
 	cursor *mongo.Cursor,
 	writer chan<- compare.ToComparatorMsg,
-	flavor util.Flavor,
+	readTimer *compare.BatchReadTimer,
+	metrics compare.ReaderMetrics,
 ) (int, error) {
 	sess := mongo.SessionFromContext(sctx)
 	if sess == nil {
@@ -654,12 +642,11 @@ func iterateCursorToChannel(
 	var docsWithTSCache []compare.DocWithTS
 
 	flush := func() error {
-		err := chanutil.WriteWithDoneCheck(
+		err := compare.SendToComparator(
 			sctx,
+			metrics,
 			writer,
-			compare.ToComparatorMsg{
-				DocsWithTS: slices.Clone(docsWithTSCache),
-			},
+			compare.ToComparatorMsg(compare.DocsToComparatorMsg(slices.Clone(docsWithTSCache))),
 		)
 		if err != nil {
 			return errors.Wrapf(
@@ -682,12 +669,12 @@ func iterateCursorToChannel(
 		return nil
 	}
 
-	for cursor.Next(sctx) {
+	for readTimer.Next(sctx, cursor) {
 		state.NoteSuccess("received a document")
 
 		docsCount++
 
-		clusterTime, err := util.GetSessionTimestamp(sess, flavor)
+		clusterTime, err := util.GetClusterTimeFromSession(sess)
 		if err != nil {
 			return 0, errors.Wrap(err, "reading cluster time from session")
 		}
@@ -769,20 +756,22 @@ func (verifier *Verifier) getDocumentsCursor(
 			{"batchSize", math.MaxInt32},
 		}
 	} else {
-		partition := task.QueryFilter.Partition
 		filterPredicates := verifier.maybeAppendGlobalFilterToPredicates(andPredicates)
-
-		useIdRange, err := verifier.canUseIdRangeFilter(sctx, collection, clusterInfo, partition)
+		useIdRange, err := verifier.canUseIdRangeFilter(
+			sctx,
+			collection,
+			clusterInfo,
+			task.QueryFilter.Partition,
+		)
 		if err != nil {
 			return nil, errors.Wrapf(err, "checking whether task %v can use a plain _id range", task.PrimaryKey)
 		}
 
 		var pqp partitions.PartitionQueryParameters
-
 		if useIdRange {
-			pqp = partition.GetQueryParametersForIdRangeUnsafe(filterPredicates)
+			pqp = task.QueryFilter.Partition.GetQueryParametersForIdRangeUnsafe(filterPredicates)
 		} else {
-			pqp, err = partition.GetQueryParameters(clusterInfo, filterPredicates)
+			pqp, err = task.QueryFilter.Partition.GetQueryParameters(clusterInfo, filterPredicates)
 			if err != nil {
 				return nil, errors.Wrapf(err, "getting query parameters for task: %+v", task)
 			}
@@ -820,26 +809,13 @@ func (verifier *Verifier) getDocumentsCursor(
 
 	// We never want to read before the change stream start time,
 	// or for the last generation, the change stream end time.
-	//
-	// DocumentDB has no gossiped cluster time, so afterClusterTime is
-	// meaningless there and the server rejects causally-consistent reads
-	// outright. Instead we rely on its guarantee that primary reads are
-	// read-after-write consistent, combined with the fact that the change
-	// reader is opened before any scan read is issued (see
-	// initializeChangeReaders). A write therefore either committed before our
-	// read, in which case the primary shows it to us, or after it, in which
-	// case its timestamp follows the reader's start point and the change
-	// stream captures it. checkDocumentDBReadPreference enforces the primary
-	// read preference that this argument depends on.
-	if !clusterInfo.Flavor.IsDocumentDB() {
-		cmd = append(
-			cmd,
-			bson.E{"readConcern", bson.D{
-				{"level", "majority"},
-				{"afterClusterTime", readConcernTS},
-			}},
-		)
-	}
+	cmd = append(
+		cmd,
+		bson.E{"readConcern", bson.D{
+			{"level", "majority"},
+			{"afterClusterTime", readConcernTS},
+		}},
+	)
 
 	// Suppress this log for recheck tasks because the list of IDs can be
 	// quite long.

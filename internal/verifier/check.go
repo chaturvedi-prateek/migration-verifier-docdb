@@ -6,8 +6,8 @@ import (
 	"time"
 
 	"github.com/10gen/migration-verifier/contextplus"
-	"github.com/10gen/migration-verifier/internal/logger"
 	"github.com/10gen/migration-verifier/internal/retry"
+	"github.com/10gen/migration-verifier/internal/verifier/api"
 	"github.com/10gen/migration-verifier/internal/verifier/compare"
 	"github.com/10gen/migration-verifier/internal/verifier/tasks"
 	"github.com/10gen/migration-verifier/mslices"
@@ -16,6 +16,7 @@ import (
 	"github.com/goaux/timer"
 	"github.com/mongodb-labs/migration-tools/bsontools"
 	"github.com/pkg/errors"
+	"github.com/samber/lo"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -32,7 +33,7 @@ const (
 )
 
 var (
-	failedStatuses = mapset.NewSet(
+	mismatchStatuses = mapset.NewSet(
 		tasks.Failed,
 		tasks.MetadataMismatch,
 	)
@@ -43,22 +44,44 @@ var (
 	)
 )
 
-// Check is the asynchronous entry point to Check, should only be called by the web server. Use
-// CheckDriver directly for synchronous run.
-// testChan is a pair of channels for coordinating generations in tests.
-// testChan[0] is a channel signalled when when a generation is complete
-// testChan[1] is a channel signalled when Check should continue with the next generation.
-func (verifier *Verifier) Check(ctx context.Context, filter bson.D) {
+// StartCheck runs a check in the background. It fails with
+// api.ErrCheckInProgress if a check is already running. If the check fails,
+// reportErr is called with the error.
+func (verifier *Verifier) StartCheck(
+	ctx context.Context,
+	reportErr func(error),
+	filter bson.D,
+) error {
+	// Claim the check before returning, so that a second call fails rather
+	// than racing this one.
+	release := verifier.claimCheck()
+
+	if release == nil {
+		return api.ErrCheckInProgress
+	}
+
+	profileCtx, stopProfile := contextplus.WithCancelCause(ctx)
+
+	verifier.MaybeStartPeriodicHeapProfileCollection(profileCtx)
+
 	go func() {
-		err := verifier.CheckDriver(ctx, filter)
-		if err != nil {
-			verifier.logger.Fatal().
+		defer release()
+
+		err := verifier.runClaimedCheck(ctx, filter)
+
+		if err != nil && ctx.Err() == nil {
+			verifier.logger.Error().
 				Int("generation", verifier.generation).
 				Err(err).
-				Msg("Fatal error.")
+				Msg("Check failed.")
+
+			reportErr(fmt.Errorf("check failed in generation %d: %w", verifier.generation, err))
 		}
+
+		stopProfile(err)
 	}()
-	verifier.MaybeStartPeriodicHeapProfileCollection(ctx)
+
+	return nil
 }
 
 func (verifier *Verifier) CheckWorker(ctxIn context.Context) error {
@@ -171,21 +194,46 @@ func (verifier *Verifier) CheckWorker(ctxIn context.Context) error {
 	return nil
 }
 
+// claimCheck marks a check as running. It returns a function to release the
+// claim, or nil if a check is already running.
+func (verifier *Verifier) claimCheck() func() {
+	if verifier.running.CompareAndSwap(false, true) {
+		return func() {
+			// Record idle while still holding the claim. Otherwise a new
+			// check could claim the verifier and record its phase first.
+			verifier.getMetrics().recordPhase(context.Background(), Idle)
+			verifier.running.Store(false)
+		}
+	}
+
+	return nil
+}
+
+// CheckDriver runs a check and returns when it finishes. If a check is already
+// running, it does nothing.
 func (verifier *Verifier) CheckDriver(ctx context.Context, filter bson.D, testChan ...chan struct{}) error {
-	verifier.mux.Lock()
-	if verifier.running {
-		verifier.mux.Unlock()
+	release := verifier.claimCheck()
+	if release == nil {
 		verifier.logger.Info().Msg("Verifier already checking the collections")
 		return nil
 	}
-	verifier.running = true
+
+	defer release()
+
+	return verifier.runClaimedCheck(ctx, filter, testChan...)
+}
+
+// runClaimedCheck runs a check that claimCheck has claimed.
+func (verifier *Verifier) runClaimedCheck(
+	ctx context.Context,
+	filter bson.D,
+	testChan ...chan struct{},
+) error {
+	lo.Assert(verifier.running.Load(), "must be running")
+
+	verifier.mux.Lock()
 	verifier.globalFilter = filter
 
-	defer func() {
-		verifier.mux.Lock()
-		verifier.running = false
-		verifier.mux.Unlock()
-	}()
 	var err error
 	if verifier.startClean {
 		verifier.logger.Info().Msg("Dropping old verifier metadata")
@@ -211,6 +259,8 @@ func (verifier *Verifier) CheckDriver(ctx context.Context, filter bson.D, testCh
 		}
 	}
 
+	verifier.getMetrics().recordGeneration(ctx, verifier.generation)
+	verifier.getMetrics().recordPhase(ctx, verifier.getPhaseWhileLocked())
 	// A DocumentDB source needs its change streams explicitly enabled. Check
 	// that before starting the readers, since an unwatched namespace would
 	// otherwise produce a silently incomplete verification rather than an
@@ -309,6 +359,12 @@ func (verifier *Verifier) CheckDriver(ctx context.Context, filter bson.D, testCh
 		time.Sleep(verifier.generationPauseDelay)
 		verifier.mux.Lock()
 		if verifier.lastGeneration {
+			verifier.getMetrics().recordGenerationDuration(
+				ctx,
+				verifier.generation,
+				time.Since(verifier.generationStartTime),
+			)
+
 			verifier.mux.Unlock()
 
 			verifier.logger.Debug().
@@ -349,8 +405,11 @@ func (verifier *Verifier) CheckDriver(ctx context.Context, filter bson.D, testCh
 			verifier.lastGeneration = true
 		}
 
+		generationDuration := time.Since(verifier.generationStartTime)
+		verifier.getMetrics().recordGenerationDuration(ctx, verifier.generation, generationDuration)
+
 		if verifier.getPhaseWhileLocked() == Recheck {
-			verifier.recheckDurations.Push(time.Since(verifier.generationStartTime))
+			verifier.recheckDurations.Push(generationDuration)
 		}
 
 		// Increment the in-memory generation so that the change readers will
@@ -360,6 +419,8 @@ func (verifier *Verifier) CheckDriver(ctx context.Context, filter bson.D, testCh
 		// derive from rechecks enqueued during generation 2.
 		verifier.generation++
 		verifier.generationStartTime = time.Now()
+		verifier.getMetrics().recordGeneration(ctx, verifier.generation)
+		verifier.getMetrics().recordPhase(ctx, verifier.getPhaseWhileLocked())
 		verifier.srcChangeReader.getEventRecorder().Reset()
 		verifier.dstChangeReader.getEventRecorder().Reset()
 
@@ -557,46 +618,6 @@ func (verifier *Verifier) CreateInitialTasksIfNeeded(ctx context.Context) error 
 	return nil
 }
 
-func FetchFailedAndIncompleteTasks(
-	ctx context.Context,
-	logger *logger.Logger,
-	coll *mongo.Collection,
-	taskType tasks.Type,
-	generation int,
-) ([]tasks.Task, []tasks.Task, error) {
-	var FailedTasks, allTasks, IncompleteTasks []tasks.Task
-
-	err := retry.New().WithCallback(
-		func(ctx context.Context, _ *retry.FuncInfo) error {
-			cur, err := coll.Find(ctx, bson.D{
-				bson.E{Key: "type", Value: taskType},
-				bson.E{Key: "generation", Value: generation},
-			})
-			if err != nil {
-				return err
-			}
-
-			err = cur.All(ctx, &allTasks)
-			if err != nil {
-				return err
-			}
-			for _, t := range allTasks {
-				if failedStatuses.Contains(t.Status) {
-					FailedTasks = append(FailedTasks, t)
-				} else if t.Status != tasks.Completed {
-					IncompleteTasks = append(IncompleteTasks, t)
-				}
-			}
-
-			return nil
-		},
-		"fetching generation %d's failed & incomplete tasks",
-		generation,
-	).Run(ctx, logger)
-
-	return FailedTasks, IncompleteTasks, err
-}
-
 // work is the logic for an individual worker thread.
 func (verifier *Verifier) work(
 	ctx context.Context,
@@ -623,6 +644,8 @@ func (verifier *Verifier) work(
 		}
 
 		elapsed := time.Since(startedFind)
+		verifier.getMetrics().recordFindTaskDuration(ctx, elapsed)
+
 		if elapsed > findTaskTimeWarnThreshold {
 			verifier.logger.Warn().
 				Int("workerNum", workerNum).
@@ -683,6 +706,8 @@ func (verifier *Verifier) processAnyTask(
 				switch task.Type {
 				case tasks.VerifyCollection:
 					return verifier.ProcessCollectionVerificationTask(ctx, workerNum, task)
+				case tasks.PartitionIDRange:
+					return verifier.ProcessPartitionIDRangeTask(ctx, workerNum, task)
 				case tasks.VerifyDocuments:
 					_, err := verifier.ProcessVerifyTask(ctx, workerNum, task)
 					return err
@@ -812,6 +837,10 @@ func (v *Verifier) initializeChangeReaders() error {
 		)
 	default:
 		return fmt.Errorf("bad destination change reader: %#q", v.dstChangeReaderMethod)
+	}
+
+	if err := v.getMetrics().observeChangeReaders(v.srcChangeReader, v.dstChangeReader); err != nil {
+		return fmt.Errorf("observing change readers for metrics: %w", err)
 	}
 
 	return nil

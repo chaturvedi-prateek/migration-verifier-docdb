@@ -121,8 +121,7 @@ func (verifier *Verifier) GetProgress(ctx context.Context) (api.Progress, error)
 
 		srcChangeStats = api.ProgressChangeStats{
 			EventsPerSecond: verifier.srcChangeReader.getEventsPerSecond(),
-			LagSecs: option.Map(
-				srcLag,
+			LagSecs: srcLag.Map(
 				chain(
 					time.Duration.Seconds,
 					safecast.MustConvert[int, float64],
@@ -140,8 +139,7 @@ func (verifier *Verifier) GetProgress(ctx context.Context) (api.Progress, error)
 
 		dstChangeStats = api.ProgressChangeStats{
 			EventsPerSecond: verifier.dstChangeReader.getEventsPerSecond(),
-			LagSecs: option.Map(
-				dstLag,
+			LagSecs: dstLag.Map(
 				chain(
 					time.Duration.Seconds,
 					safecast.MustConvert[int, float64],
@@ -208,7 +206,7 @@ func chain[T1, T2, T3 any](f1 func(a T1) T2, f2 func(b T2) T3) func(T1) T3 {
 func (verifier *Verifier) getPhaseWhileLocked() string {
 	verifier.assertLocked()
 
-	if !verifier.running {
+	if !verifier.running.Load() {
 		return Idle
 	}
 

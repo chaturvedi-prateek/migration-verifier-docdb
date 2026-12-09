@@ -38,13 +38,24 @@ const (
 func CreateSingleNaturalOrderPartition(
 	ctx context.Context,
 	srcColl *mongo.Collection,
+	subLogger *logger.Logger,
 	srcURI string,
 	readPref *readpref.ReadPref,
+	afterClusterTime bson.Timestamp,
 ) (option.Option[Partition], error) {
-	_, hostnameAndPort, topIDOpt, err := getDirectCollAndTopID(ctx, srcColl, srcURI, readPref)
+	directColl, hostnameAndPort, topIDOpt, err := getDirectCollAndTopID(
+		ctx,
+		srcColl,
+		subLogger,
+		srcURI,
+		readPref,
+		afterClusterTime,
+	)
 	if err != nil {
 		return option.None[Partition](), err
 	}
+
+	defer mmongo.DisconnectOrWarn(ctx, subLogger, directColl.Database().Client())
 
 	if !topIDOpt.IsSome() {
 		return option.None[Partition](), nil
@@ -64,11 +75,18 @@ func CreateSingleNaturalOrderPartition(
 	}), nil
 }
 
+// getDirectCollAndTopID returns a collection handle from a new direct client
+// to the node that the given readPref selects.
+//
+// If this succeeds, the caller MUST disconnect the returned collection’s
+// client.
 func getDirectCollAndTopID(
 	ctx context.Context,
 	srcColl *mongo.Collection,
+	subLogger *logger.Logger,
 	srcURI string,
 	readPref *readpref.ReadPref,
+	afterClusterTime bson.Timestamp,
 ) (*mongo.Collection, string, option.Option[bson.RawValue], error) {
 	helloRaw, err := util.GetHelloRaw(
 		ctx,
@@ -95,8 +113,10 @@ func getDirectCollAndTopID(
 
 		// Avoid storing a null upper limit. See architecture
 	// documentation for rationale.
-	topRecordIDOpt, err := GetTopRecordID(ctx, coll)
+	topRecordIDOpt, err := GetTopRecordID(ctx, coll, afterClusterTime)
 	if err != nil {
+		mmongo.DisconnectOrWarn(ctx, subLogger, directClient)
+
 		return nil, "", option.None[bson.RawValue](), errors.Wrapf(err, "fetching top record ID")
 	}
 
@@ -112,7 +132,9 @@ func getDirectCollAndTopID(
 // collection in natural order.
 //
 // Callers should parse the Partition structs from the returned channel.
-// Each Partition gets a dedicated task.
+// Each Partition gets a dedicated task. The channel is closed once all
+// partitions are sent. If the collection is empty, the returned channel
+// is already closed.
 //
 // NB: This ignores document filtering because we’re doing a collection
 // scan anyway later on to compare the documents.
@@ -123,6 +145,7 @@ func PartitionCollectionNaturalOrder(
 	subLogger *logger.Logger,
 	srcURI string,
 	readPref *readpref.ReadPref,
+	afterClusterTime bson.Timestamp,
 ) (chan mo.Result[Partition], error) {
 
 	// Time-series bucket collections’ `_id`s are always auto-assigned, which
@@ -136,23 +159,42 @@ func PartitionCollectionNaturalOrder(
 	coll, hostnameAndPort, topRecordIDOpt, err := getDirectCollAndTopID(
 		ctx,
 		baseColl,
+		subLogger,
 		srcURI,
 		readPref,
+		afterClusterTime,
 	)
 	if err != nil {
 		return nil, err
 	}
 
-	if !topRecordIDOpt.IsSome() {
-		// If the collection is empty then there’s no point in partitioning it.
-		// Any documents created during generation 0 will be rechecked in
-		// generation 1.
-		return nil, nil
-	}
+	// Once partitioning starts, the partitioning goroutine owns the direct
+	// client (and the session, below).
+	startedPartitioning := false
+	defer func() {
+		if !startedPartitioning {
+			mmongo.DisconnectOrWarn(ctx, subLogger, coll.Database().Client())
+		}
+	}()
 
 	pChan := make(chan mo.Result[Partition])
 
-	collSizeInBytes, docCount, _, err := GetSizeAndDocumentCount(ctx, subLogger, coll)
+	topRecordID, hasDocs := topRecordIDOpt.Get()
+	if !hasDocs {
+		// If the collection is empty then there’s no point in partitioning it.
+		// Any documents created during generation 0 will be rechecked in
+		// generation 1.
+		//
+		// The caller decided to partition this collection based on its
+		// stats, which can disagree with what we just read (e.g., if
+		// documents were deleted in the interim, or if fast-count is
+		// inaccurate). So we return a closed channel rather than nil:
+		// reading from a nil channel would block forever.
+		close(pChan)
+		return pChan, nil
+	}
+
+	collSizeInBytes, docCount, err := GetSizeAndDocumentCount(ctx, subLogger, coll)
 	if err != nil {
 		return nil, errors.Wrapf(err, "getting collection size & count")
 	}
@@ -173,6 +215,7 @@ func PartitionCollectionNaturalOrder(
 		{"$_requestResumeToken", true},
 		{"readConcern", bson.D{
 			{"level", "majority"},
+			{"afterClusterTime", afterClusterTime},
 		}},
 
 		// Discard the actual document. All we want are the resume tokens.
@@ -191,6 +234,12 @@ func PartitionCollectionNaturalOrder(
 	if err != nil {
 		return nil, errors.Wrapf(err, "starting session")
 	}
+
+	defer func() {
+		if !startedPartitioning {
+			sess.EndSession(ctx)
+		}
+	}()
 
 	sessCtx := mongo.NewSessionContext(ctx, sess)
 
@@ -220,13 +269,19 @@ func PartitionCollectionNaturalOrder(
 		}
 	}
 
+	startedPartitioning = true
+
 	go func() {
-		defer close(pChan)
+		defer func() {
+			close(pChan)
+			sess.EndSession(ctx)
+			mmongo.DisconnectOrWarn(ctx, subLogger, coll.Database().Client())
+		}()
 
 		priorToken := bsontools.ToRawValue(bson.Null{})
 		var err error
 
-		for !c.IsFinished() {
+		for {
 			var curTokenOpt option.Option[bson.Raw]
 			curTokenOpt, err = cursor.GetResumeToken(c)
 			if err != nil {
@@ -234,20 +289,27 @@ func PartitionCollectionNaturalOrder(
 				break
 			}
 
-			curToken, hasToken := curTokenOpt.Get()
-			if !hasToken {
-				break
-			}
-
 			var recIDRV bson.RawValue
-			recIDRV, err = curToken.LookupErr(RecordID)
-			if err != nil {
-				err = errors.Wrapf(err, "reading record ID from resume token (%v)", curToken)
-				break
+
+			curToken, hasToken := curTokenOpt.Get()
+			if hasToken {
+				recIDRV, err = curToken.LookupErr(RecordID)
+				if err != nil {
+					err = errors.Wrapf(err, "reading record ID from resume token (%v)", curToken)
+					break
+				}
+			} else {
+				if !c.IsFinished() {
+					err = errors.New("server omitted resume token from unfinished cursor’s response?!?!")
+					break
+				}
+
+				recIDRV = topRecordID
 			}
 
+			// This can happen at the end of a cursor.
 			if recIDRV.Type == bson.TypeNull {
-				recIDRV = topRecordIDOpt.MustGetf("got null resume token but have no top record ID?!?")
+				recIDRV = topRecordID
 			}
 
 			partition := Partition{
@@ -310,19 +372,34 @@ func PartitionCollectionNaturalOrder(
 func GetTopRecordID(
 	ctx context.Context,
 	coll *mongo.Collection,
+	afterClusterTime bson.Timestamp,
 ) (option.Option[bson.RawValue], error) {
+	sess, err := coll.Database().Client().StartSession(
+		options.Session().SetCausalConsistency(true),
+	)
+	if err != nil {
+		return option.None[bson.RawValue](), errors.Wrap(err, "starting session")
+	}
+	defer sess.EndSession(ctx)
+
+	if err := sess.AdvanceOperationTime(&afterClusterTime); err != nil {
+		return option.None[bson.RawValue](), errors.Wrap(err, "advancing operation time")
+	}
+
+	sctx := mongo.NewSessionContext(ctx, sess)
+
 	cursor, err := coll.
 		Database().
 		Collection(coll.Name(), options.Collection().
 			SetReadConcern(readconcern.Majority()),
 		).
 		Find(
-			ctx,
+			sctx,
 			bson.D{},
 			options.Find().
 				SetSort(bson.D{{"$natural", -1}}).
 				SetLimit(1).
-				SetProjection(bson.D{{"id", 0}}).
+				SetProjection(bson.D{{"_id", 0}}).
 				SetShowRecordID(true),
 		)
 
@@ -334,7 +411,7 @@ func GetTopRecordID(
 	}
 
 	var docs []bson.Raw
-	err = cursor.All(ctx, &docs)
+	err = cursor.All(sctx, &docs)
 	if err != nil {
 		return option.None[bson.RawValue](), errors.Wrap(
 			err,

@@ -49,7 +49,8 @@ func ReadNaturalPartitionFromSource(
 	docFilter option.Option[bson.D],
 	compareMethod Method,
 	toCompare chan<- ToComparatorMsg,
-	toDst chan<- []DocID,
+	toDst chan<- NaturalSrcToDstMsg,
+	metrics ReaderMetrics,
 ) error {
 	defer close(toCompare)
 	defer close(toDst)
@@ -100,11 +101,15 @@ func ReadNaturalPartitionFromSource(
 		)
 	}
 
+	openStart := time.Now()
+
 	cursor, err := openSourceCursor(sctx, logger, coll, tasksColl, task, createCmd, resumeTokenOpt, startRecordID)
 	if err != nil {
 		return err
 	}
 	defer cursor.Close(ctx)
+
+	readTimer := NewBatchReadTimer(metrics, time.Since(openStart))
 
 	retryState.NoteSuccess("opened cursor")
 
@@ -112,6 +117,7 @@ func ReadNaturalPartitionFromSource(
 		ctx, sess, logger, retryState, cursor, task, compareMethod,
 		docProjection != nil,
 		startRecordID, task.QueryFilter.Partition.Upper, toCompare, toDst,
+		readTimer, metrics,
 	)
 }
 
@@ -236,14 +242,20 @@ func processCursor(
 	startRecordID option.Option[bson.RawValue],
 	upperRecordID bson.RawValue,
 	toCompare chan<- ToComparatorMsg,
-	toDst chan<- []DocID,
+	toDst chan<- NaturalSrcToDstMsg,
+	readTimer *BatchReadTimer,
+	metrics ReaderMetrics,
 ) error {
 	var batch []DocWithTS
 	var batchDocIDs []DocID
 
+	// batchNum numbers the source cursor batches, starting at 0 for each
+	// read attempt.
+	var batchNum uint64
+
 cursorLoop:
 	for {
-		if !cursor.Next(ctx) {
+		if !readTimer.Next(ctx, cursor) {
 			if cursor.Err() != nil {
 				return errors.Wrapf(cursor.Err(), "reading documents")
 			}
@@ -311,16 +323,18 @@ cursorLoop:
 		batchDocIDs = append(batchDocIDs, NewDocIDFromPool(docID))
 
 		if cursor.RemainingBatchLength() == 0 {
-			if err := flushSourceBatch(ctx, logger, retryState, task, &batch, &batchDocIDs, toCompare, toDst); err != nil {
+			if err := flushSourceBatch(ctx, logger, retryState, task, batchNum, &batch, &batchDocIDs, toCompare, toDst, metrics); err != nil {
 				return errors.Wrapf(err, "flushing docs")
 			}
+
+			batchNum++
 		}
 	}
 
 	retryState.NoteSuccess("reached end of cursor")
 
 	if len(batch) > 0 {
-		if err := flushSourceBatch(ctx, logger, retryState, task, &batch, &batchDocIDs, toCompare, toDst); err != nil {
+		if err := flushSourceBatch(ctx, logger, retryState, task, batchNum, &batch, &batchDocIDs, toCompare, toDst, metrics); err != nil {
 			return errors.Wrapf(err, "flushing final docs")
 		}
 	}
@@ -333,10 +347,12 @@ func flushSourceBatch(
 	logger *logger.Logger,
 	retryState retry.SuccessNotifier,
 	task *tasks.Task,
+	batchNum uint64,
 	batch *[]DocWithTS,
 	batchDocIDs *[]DocID,
 	toCompare chan<- ToComparatorMsg,
-	toDst chan<- []DocID,
+	toDst chan<- NaturalSrcToDstMsg,
+	metrics ReaderMetrics,
 ) error {
 	logger.Trace().
 		Any("task", task.PrimaryKey).
@@ -344,7 +360,14 @@ func flushSourceBatch(
 		Int("count", len(*batchDocIDs)).
 		Msg("Flushing source document IDs to dst.")
 
-	err := chanutil.WriteWithDoneCheck(ctx, toDst, slices.Clone(*batchDocIDs))
+	err := chanutil.WriteWithDoneCheck(
+		ctx,
+		toDst,
+		NaturalSrcToDstMsg{
+			BatchNum: batchNum,
+			IDs:      slices.Clone(*batchDocIDs),
+		},
+	)
 	if err != nil {
 		return errors.Wrapf(err, "sending %d doc IDs to dst", len(*batchDocIDs))
 	}
@@ -361,12 +384,11 @@ func flushSourceBatch(
 	toCompareStart := time.Now()
 
 	for chunk := range mslices.Chunk(slices.Clone(*batch), ToComparatorBatchSize) {
-		err = chanutil.WriteWithDoneCheck(
+		err = SendToComparator(
 			ctx,
+			metrics,
 			toCompare,
-			ToComparatorMsg{
-				DocsWithTS: chunk,
-			},
+			ToComparatorMsg(DocsToComparatorMsg(chunk)),
 		)
 		if err != nil {
 			return errors.Wrapf(err, "sending %d of %d src docs to compare", len(chunk), len(*batch))
@@ -374,6 +396,15 @@ func flushSourceBatch(
 	}
 
 	retryState.NoteSuccess("sent %d src docs to compare thread", len(*batch))
+
+	err = chanutil.WriteWithDoneCheck(
+		ctx,
+		toCompare,
+		ToComparatorMsg(BatchDoneComparatorMsg(batchNum)),
+	)
+	if err != nil {
+		return errors.Wrapf(err, "sending batch-done message (batch %d) to compare", batchNum)
+	}
 
 	logger.Trace().
 		Any("task", task.PrimaryKey).

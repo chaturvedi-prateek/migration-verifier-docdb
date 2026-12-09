@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net/http"
 	_ "net/http/pprof"
 	"os"
 	"slices"
@@ -42,6 +43,7 @@ import (
 	"github.com/dustin/go-humanize"
 	"github.com/mongodb-labs/migration-tools/bsontools"
 	"github.com/mongodb-labs/migration-tools/mongotools/index"
+	"github.com/mongodb-labs/migration-tools/option"
 	"github.com/olekukonko/tablewriter"
 	"github.com/pkg/errors"
 	"github.com/samber/lo"
@@ -52,6 +54,8 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/readconcern"
 	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
+	otelmetric "go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/noop"
 )
 
 // DDLHandling describes how the verifier responds to DDL events on the source.
@@ -122,7 +126,7 @@ var timeFormat = time.RFC3339
 type Verifier struct {
 	writesOff          bool
 	lastGeneration     bool
-	running            bool
+	running            atomic.Bool // whether a check is running; claim with claimCheck
 	generation         int
 	port               int
 	srcURI             string
@@ -181,6 +185,10 @@ type Verifier struct {
 	// worthwhile for now.
 	partitionSizeInBytes types.ByteCount
 
+	// objectIDSplitThreshold is the number of partitions after which an
+	// ObjectID range’s partitionIDRange task splits the rest of its range.
+	objectIDSplitThreshold int
+
 	readPreference *readpref.ReadPref
 
 	logger *logger.Logger
@@ -205,6 +213,11 @@ type Verifier struct {
 	globalFilter bson.D
 
 	pprofInterval time.Duration
+
+	// metricsHandler, if set, serves metrics at the web server’s /metrics.
+	metricsHandler option.Option[http.Handler]
+
+	metrics *verifierMetrics
 
 	workerTracker        *WorkerTracker
 	docsComparedHistory  *history.History[types.DocumentCount]
@@ -240,7 +253,7 @@ func NewVerifier(settings VerifierSettings, logPath string) *Verifier {
 
 	logger, logWriter := getLoggerAndWriter(logPath)
 
-	return &Verifier{
+	verifier := &Verifier{
 		logger: logger,
 		writer: logWriter,
 
@@ -250,6 +263,8 @@ func NewVerifier(settings VerifierSettings, logPath string) *Verifier {
 		partitionSizeInBytes: 400 * 1024 * 1024,
 		failureDisplaySize:   DefaultFailureDisplaySize,
 		srcFlavor:            util.FlavorAuto,
+
+		objectIDSplitThreshold: defaultObjectIDSplitThreshold,
 
 		readConcernSetting: readConcern,
 		ddlHandling:        ddlHandling,
@@ -269,6 +284,46 @@ func NewVerifier(settings VerifierSettings, logPath string) *Verifier {
 		srcLastRecheckedTS: msync.NewDataGuard(bson.Timestamp{}),
 		dstLastRecheckedTS: msync.NewDataGuard(bson.Timestamp{}),
 	}
+
+	verifier.metrics = newVerifierMetrics(noop.NewMeterProvider())
+
+	return verifier
+}
+
+// getMetrics returns the verifier’s current instruments.
+func (verifier *Verifier) getMetrics() *verifierMetrics {
+	return verifier.metrics
+}
+
+// collectionReaderMetrics records the measurements of a reader of a
+// cluster’s documents to compare.
+type collectionReaderMetrics struct {
+	verifier  *Verifier
+	cluster   whichCluster
+	namespace string
+}
+
+var _ compare.ReaderMetrics = collectionReaderMetrics{}
+
+// createReaderMetrics returns the metrics for a reader of coll’s documents
+// from the given cluster.
+func (verifier *Verifier) createReaderMetrics(
+	cluster whichCluster,
+	coll *mongo.Collection,
+) collectionReaderMetrics {
+	return collectionReaderMetrics{
+		verifier:  verifier,
+		cluster:   cluster,
+		namespace: coll.Database().Name() + "." + coll.Name(),
+	}
+}
+
+func (m collectionReaderMetrics) RecordBatchRead(ctx context.Context, read compare.BatchReadStats) {
+	m.verifier.getMetrics().recordCollectionRead(ctx, m.cluster, m.namespace, read)
+}
+
+func (m collectionReaderMetrics) RecordSendWait(ctx context.Context, wait time.Duration) {
+	m.verifier.getMetrics().recordReaderSendWait(ctx, m.cluster, wait)
 }
 
 // ConfigureReadConcern
@@ -424,6 +479,18 @@ func (verifier *Verifier) GetLogger() *logger.Logger {
 	return verifier.logger
 }
 
+// GetSrcReplSetName returns the source’s replica set name, if the source is
+// a replica set. Call it after SetSrcURI.
+func (verifier *Verifier) GetSrcReplSetName() option.Option[string] {
+	return option.IfNotZero(verifier.srcClusterInfo.SetName)
+}
+
+// GetDstReplSetName returns the destination’s replica set name, if the
+// destination is a replica set. Call it after SetDstURI.
+func (verifier *Verifier) GetDstReplSetName() option.Option[string] {
+	return option.IfNotZero(verifier.dstClusterInfo.SetName)
+}
+
 func (verifier *Verifier) SetMetaURI(ctx context.Context, uri string) error {
 	var err error
 	verifier.metaClient, _, err = verifier.getClient(ctx, uri, readpref.Primary())
@@ -477,6 +544,19 @@ func (verifier *Verifier) AddMetaIndexes(ctx context.Context) error {
 				},
 			},
 
+			// This is here so that _id-partitioning tasks can quickly
+			// find where to resume, and so that a collection task can
+			// quickly find the _id-partitioning tasks that it created.
+			{
+				Keys: bson.D{
+					{"parent_task_id", 1},
+					{"query_filter.partition.upperBound", -1},
+				},
+				Options: options.Index().SetPartialFilterExpression(
+					bson.D{{"parent_task_id", bson.D{{"$exists", true}}}},
+				),
+			},
+
 			// These are here so we can quickly recall last-rechecked
 			// optimes on restart.
 			{
@@ -505,6 +585,32 @@ func (verifier *Verifier) AddMetaIndexes(ctx context.Context) error {
 
 func (verifier *Verifier) SetServerPort(port int) {
 	verifier.port = port
+}
+
+// SetMetricsHandler makes the web server serve handler at /metrics.
+func (verifier *Verifier) SetMetricsHandler(handler http.Handler) {
+	verifier.metricsHandler = option.Some(handler)
+}
+
+// SetMeterProvider makes the verifier record its metrics with provider’s
+// instruments. Without it, the verifier records to no-op instruments. Call it
+// before starting a check.
+func (verifier *Verifier) SetMeterProvider(provider otelmetric.MeterProvider) {
+	// Just in case metrics were already set, unregister existing
+	// callbacks before creating new metrics.
+	if verifier.metrics != nil {
+		if registration, has := verifier.metrics.workerCallback.Get(); has {
+			lo.Must0(registration.Unregister())
+		}
+
+		if registration, has := verifier.metrics.changeReaderCallback.Get(); has {
+			lo.Must0(registration.Unregister())
+		}
+	}
+	verifier.metrics = newVerifierMetrics(provider)
+	verifier.metrics.recordPhase(context.Background(), Idle)
+
+	lo.Must0(verifier.metrics.observeWorkers(verifier.workerTracker))
 }
 
 func (verifier *Verifier) SetNumWorkers(arg int) error {
@@ -903,7 +1009,7 @@ REPORTS:
 
 			eg.Go(
 				func() error {
-					err := recordMismatches(
+					err := verifier.recordMismatches(
 						egCtx,
 						verifier.metaClient.Database(verifier.metaDBName),
 						&task,
@@ -1211,7 +1317,6 @@ func (verifier *Verifier) compareCollectionSpecifications(
 	// skip document verification for the whole namespace.
 	canCompareData = canCompareData &&
 		isCappedOption(srcSpec.Options) == isCappedOption(dstSpec.Options)
-
 	return results, canCompareData, nil
 }
 
@@ -1434,12 +1539,11 @@ func (verifier *Verifier) verifyMetadataAndPartitionCollection(
 
 	var collBytes types.ByteCount
 	var docsCount types.DocumentCount
-	var isCapped bool
 
 	if hasSrcSpec && srcSpec.Type == "collection" {
 		// We set the collection size & doc count in the task up-front so that
 		// logs can immediately show progress against the total data size.
-		collBytes, docsCount, isCapped, err = verifier.setCollectionSizeInTask(ctx, task, srcColl)
+		collBytes, docsCount, err = verifier.setCollectionSizeInTask(ctx, task, srcColl)
 		if err != nil {
 			return errors.Wrapf(err, "fetching & persisting collection size")
 		}
@@ -1473,7 +1577,7 @@ func (verifier *Verifier) verifyMetadataAndPartitionCollection(
 		)
 	}
 	if specificationProblems != nil {
-		err := recordMismatches(
+		err := verifier.recordMismatches(
 			ctx,
 			verifier.verificationDatabase(),
 			task,
@@ -1521,7 +1625,7 @@ func (verifier *Verifier) verifyMetadataAndPartitionCollection(
 			}
 		}
 
-		err := recordMismatches(
+		err := verifier.recordMismatches(
 			ctx,
 			verifier.verificationDatabase(),
 			task,
@@ -1551,7 +1655,7 @@ func (verifier *Verifier) verifyMetadataAndPartitionCollection(
 			}
 		}
 
-		err := recordMismatches(
+		err := verifier.recordMismatches(
 			ctx,
 			verifier.verificationDatabase(),
 			task,
@@ -1574,7 +1678,6 @@ func (verifier *Verifier) verifyMetadataAndPartitionCollection(
 			workerNum,
 			collBytes,
 			docsCount,
-			isCapped,
 		)
 		if err != nil {
 			return errors.Wrapf(err, "partitioning collection")
@@ -1592,7 +1695,7 @@ func (verifier *Verifier) setCollectionSizeInTask(
 	ctx context.Context,
 	task *tasks.Task,
 	srcColl *mongo.Collection,
-) (types.ByteCount, types.DocumentCount, bool, error) {
+) (types.ByteCount, types.DocumentCount, error) {
 	lo.Assertf(
 		task.Type == tasks.VerifyCollection,
 		"task %v type should be %#q but is %#q",
@@ -1608,13 +1711,13 @@ func (verifier *Verifier) setCollectionSizeInTask(
 		task.Status,
 	)
 
-	collBytes, docsCount, isCapped, err := partitions.GetSizeAndDocumentCount(
+	collBytes, docsCount, err := partitions.GetSizeAndDocumentCount(
 		ctx,
 		verifier.logger,
 		srcColl,
 	)
 	if err != nil {
-		return 0, 0, false, errors.Wrapf(err, "getting %#q’s size", FullName(srcColl))
+		return 0, 0, errors.Wrapf(err, "getting %#q’s size", FullName(srcColl))
 	}
 
 	task.DocumentsCount = docsCount
@@ -1633,7 +1736,7 @@ func (verifier *Verifier) setCollectionSizeInTask(
 			Msg("Failed to update verification task with collection stats.")
 	}
 
-	return collBytes, docsCount, isCapped, nil
+	return collBytes, docsCount, nil
 }
 
 func (verifier *Verifier) partitionCollection(
@@ -1642,7 +1745,6 @@ func (verifier *Verifier) partitionCollection(
 	workerNum int,
 	collBytes types.ByteCount,
 	docsCount types.DocumentCount,
-	isCapped bool,
 ) error {
 	lo.Assertf(
 		task.Generation == 0,
@@ -1686,8 +1788,7 @@ func (verifier *Verifier) partitionCollection(
 				srcColl.Database().Name(),
 				srcColl.Name(),
 			},
-			Upper:    bsontools.ToRawValue(bson.MaxKey{}),
-			IsCapped: isCapped,
+			Upper: bsontools.ToRawValue(bson.MaxKey{}),
 		}
 
 		_, err = verifier.InsertPartitionVerificationTask(
@@ -1731,40 +1832,50 @@ func (verifier *Verifier) partitionCollection(
 		if verifier.srcIsDocumentDB() {
 			// DocumentDB supports neither $sampleRate nor $bucketAuto, so
 			// both of the MongoDB partitioners below are unavailable.
-			var err error
 			partitionsCount, err = verifier.createPartitionTasksWithIndexWalk(ctx, task, shardKeyFields)
 			if err != nil {
 				return errors.Wrapf(err, "partitioning %#q by index walk", srcNs)
 			}
 		} else if verifier.srcHasSampleRate() {
-			var err error
-			partitionsCount, err = verifier.createPartitionTasksWithSampleRate(ctx, task, shardKeyFields)
+			rangesCount, err := verifier.createPartitionIDRangeTasks(
+				ctx,
+				task,
+				shardKeyFields,
+			)
 			if err != nil {
-				return errors.Wrapf(err, "partitioning %#q via $sampleRate", srcNs)
-			}
-		} else {
-			verifier.logger.Warn().
-				Msg("Source MongoDB version lacks $sampleRate. Using legacy partitioning logic. This may cause imbalanced partitions, which will impede performance.")
-
-			var partitions []*partitions.Partition
-			var shardKeys []string
-
-			partitions, err := verifier.partitionAndInspectNamespace(ctx, srcNs)
-			if err != nil {
-				return errors.Wrapf(err, "partitioning %#q via $sample", srcNs)
+				return errors.Wrapf(err, "creating %#q’s _id-partitioning tasks", srcNs)
 			}
 
-			partitionsCount = len(partitions)
+			verifier.logger.Debug().
+				Int("workerNum", workerNum).
+				Any("task", task.PrimaryKey).
+				Str("namespace", srcNs).
+				Int("rangesCount", rangesCount).
+				Msgf("Created %#q _id-partitioning tasks.", tasks.PartitionIDRange)
 
-			for _, partition := range partitions {
-				_, err := verifier.InsertPartitionVerificationTask(ctx, partition, shardKeys, dstNs)
-				if err != nil {
-					return errors.Wrapf(
-						err,
-						"failed to insert a partition task for namespace %#q",
-						srcNs,
-					)
-				}
+			return nil
+		}
+
+		verifier.logger.Warn().
+			Msg("Source MongoDB version lacks $sampleRate. Using legacy partitioning logic. This may cause imbalanced partitions, which will impede performance.")
+
+		var partitions []*partitions.Partition
+
+		partitions, err := verifier.partitionAndInspectNamespace(ctx, srcNs)
+		if err != nil {
+			return errors.Wrapf(err, "partitioning %#q via $sample", srcNs)
+		}
+
+		partitionsCount = len(partitions)
+
+		for _, partition := range partitions {
+			_, err := verifier.InsertPartitionVerificationTask(ctx, partition, shardKeyFields, dstNs)
+			if err != nil {
+				return errors.Wrapf(
+					err,
+					"failed to insert a partition task for namespace %#q",
+					srcNs,
+				)
 			}
 		}
 	case partitions.SchemeNatural:
@@ -1797,8 +1908,10 @@ func (verifier *Verifier) partitionCollection(
 			partOpt, err := partitions.CreateSingleNaturalOrderPartition(
 				ctx,
 				srcColl,
+				verifier.logger,
 				verifier.srcURI,
 				verifier.readPreference,
+				verifier.srcChangeReader.getReadConcernTimestamp(),
 			)
 			if err != nil {
 				return errors.Wrapf(err, "creating partition for %#q", FullName(srcColl))
@@ -1835,6 +1948,7 @@ func (verifier *Verifier) partitionCollection(
 			verifier.logger,
 			verifier.srcURI,
 			verifier.readPreference,
+			verifier.srcChangeReader.getReadConcernTimestamp(),
 		)
 		if err != nil {
 			return fmt.Errorf("starting natural partitioning: %w", err)
@@ -2023,9 +2137,11 @@ func (verifier *Verifier) dstClientCollectionByNameSpace(namespace string) *mong
 	return verifier.dstClientDatabase(dbName).Collection(collName)
 }
 
-func (verifier *Verifier) StartServer() error {
+func (verifier *Verifier) RunServer(ctx context.Context, startCheck bool) error {
 	server := NewWebServer(verifier.port, verifier, verifier.logger)
-	return server.Run(context.Background())
+	server.metricsHandler = verifier.metricsHandler
+
+	return server.Run(ctx, startCheck)
 }
 
 // Returned boolean indicates that namespaces are cached, and
