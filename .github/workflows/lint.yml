@@ -20,5 +20,12 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version: stable
+      - name: Reject upstream release URLs
+        shell: bash
+        run: |
+          if git grep -n -E 'api\.github\.com/repos/mongodb-labs/migration-verifier|raw\.githubusercontent\.com/mongodb-labs/migration-verifier' -- ':!vendor'; then
+            echo "Fork-specific release URLs must not point to mongodb-labs/migration-verifier." >&2
+            exit 1
+          fi
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v7.0.0

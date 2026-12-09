@@ -1,12 +1,26 @@
 #!/bin/sh
 
-set -o errexit
+set -eu
 
 filename=migration_verifier
 
-RELEASE_URL="https://api.github.com/repos/mongodb-labs/migration-verifier/releases/latest"
+REPOSITORY=${GITHUB_REPOSITORY:-chaturvedi-prateek/migration-verifier-docdb}
+RELEASE_URL="https://api.github.com/repos/${REPOSITORY}/releases/latest"
 
-OS=$(uname -o | tr '[:upper:]' '[:lower:]' | sed 's|gnu/||')
+SYSTEM=$(uname -s | tr '[:upper:]' '[:lower:]')
+case "$SYSTEM" in
+    darwin)
+        OS=darwin
+        ;;
+    linux)
+        OS=linux
+        ;;
+    *)
+        echo >&2 "Unsupported operating system: $SYSTEM"
+        exit 1
+        ;;
+esac
+
 ARCH=$(uname -m)
 
 echo "Looks like you’re running $OS on $ARCH."
@@ -20,9 +34,12 @@ case "$ARCH" in
         ;;
 esac
 
-MANIFEST=$(curl -sSL "$RELEASE_URL")
+MANIFEST=$(curl -fsSL "$RELEASE_URL")
 
-VERSION=$(printf "%s" "$MANIFEST" | jq -r .name)
+if ! VERSION=$(printf "%s" "$MANIFEST" | jq -er .name); then
+    echo >&2 "Invalid GitHub release response from $RELEASE_URL"
+    exit 1
+fi
 
 echo "Latest release: $VERSION"
 

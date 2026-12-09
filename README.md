@@ -7,7 +7,7 @@ _If verifying a migration done via [mongosync](https://www.mongodb.com/docs/clus
 
 Download the verifier’s latest release:
 ```
-curl -sSL https://raw.githubusercontent.com/mongodb-labs/migration-verifier/refs/heads/main/download_latest.sh | sh
+curl -sSL https://raw.githubusercontent.com/chaturvedi-prateek/migration-verifier-docdb/refs/heads/main/download_latest.sh | sh
 ```
 (Alternatively, you can check out this repository then `./build.sh` to build from source.)
 
