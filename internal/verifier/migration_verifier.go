@@ -1832,7 +1832,7 @@ func (verifier *Verifier) partitionCollection(
 		if verifier.srcIsDocumentDB() {
 			// DocumentDB supports neither $sampleRate nor $bucketAuto, so
 			// both of the MongoDB partitioners below are unavailable.
-			partitionsCount, err = verifier.createPartitionTasksWithIndexWalk(ctx, task, shardKeyFields)
+			_, err = verifier.createPartitionTasksWithIndexWalk(ctx, task, shardKeyFields)
 			if err != nil {
 				return errors.Wrapf(err, "partitioning %#q by index walk", srcNs)
 			}

@@ -60,7 +60,7 @@ type Partition struct {
 	// Unlike the lower bound, this always exists, even in natural partitioning.
 	Upper bson.RawValue `bson:"upperBound"`
 
-	Natural bool
+	Natural  bool
 	IsCapped bool `bson:"isCapped"`
 
 	// The hostname to use when querying in $natural order.

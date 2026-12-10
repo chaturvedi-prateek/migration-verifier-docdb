@@ -8,8 +8,8 @@ import (
 	"github.com/10gen/migration-verifier/internal/logger"
 	"github.com/10gen/migration-verifier/mbson"
 	"github.com/10gen/migration-verifier/mmongo"
-	"github.com/mongodb-labs/migration-tools/bsontools"
 	"github.com/10gen/migration-verifier/mslices"
+	"github.com/mongodb-labs/migration-tools/bsontools"
 	"github.com/mongodb-labs/migration-tools/option"
 	"github.com/pkg/errors"
 	"github.com/samber/lo"
@@ -52,7 +52,7 @@ type ClusterInfo struct {
 	// SetName is the replica set’s name, from `hello`’s setName. It is empty
 	// unless Topology is TopologyReplset.
 	SetName string
-	Flavor       Flavor
+	Flavor  Flavor
 }
 
 // ClusterHasBSONSize indicates whether a cluster with the given

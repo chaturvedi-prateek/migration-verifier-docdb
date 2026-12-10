@@ -27,6 +27,8 @@ const (
 	comparatorMaxVariableBytes = 30 << 20 // MiB
 )
 
+var errReaderStalled = errors.New("document reader stalled")
+
 type comparator struct {
 	verifier  *Verifier
 	task      *tasks.Task
@@ -127,7 +129,7 @@ func (c *comparator) readBatches(
 			case <-egCtx.Done():
 				return egCtx.Err()
 			case <-c.readTimer.C:
-				return errors.Errorf("failed to read from source after %s", readTimeout)
+				return errors.Wrapf(errReaderStalled, "failed to read from source after %s", readTimeout)
 			case msg, alive := <-srcChannel:
 				if !alive {
 					c.srcClosed = true
@@ -166,7 +168,7 @@ func (c *comparator) readBatches(
 			case <-egCtx.Done():
 				return egCtx.Err()
 			case <-c.readTimer.C:
-				return errors.Errorf("failed to read from destination after %s", readTimeout)
+				return errors.Wrapf(errReaderStalled, "failed to read from destination after %s", readTimeout)
 			case msg, alive := <-dstChannel:
 				if !alive {
 					c.dstClosed = true
