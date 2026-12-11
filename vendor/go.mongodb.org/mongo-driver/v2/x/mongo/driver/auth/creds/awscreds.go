@@ -24,10 +24,13 @@ const (
 	expiryWindow = 5 * time.Minute
 )
 
-// NewAWSCredentials returns a Credentials that resolves AWS credentials by
-// chaining the given providers with the default environment, assume-role, ECS,
-// and EC2 providers in order.
-func NewAWSCredentials(httpClient *http.Client, providers ...credentials.Provider) *credentials.Credentials {
+// AWSCredentialProvider wraps AWS credentials.
+type AWSCredentialProvider struct {
+	Cred *credentials.Credentials
+}
+
+// NewAWSCredentialProvider generates new AWSCredentialProvider
+func NewAWSCredentialProvider(httpClient *http.Client, providers ...credentials.Provider) AWSCredentialProvider {
 	providers = append(
 		providers,
 		credproviders.NewEnvProvider(),
@@ -36,17 +39,12 @@ func NewAWSCredentials(httpClient *http.Client, providers ...credentials.Provide
 		credproviders.NewEC2Provider(httpClient, expiryWindow),
 	)
 
-	return credentials.NewChainCredentials(providers)
-}
-
-// AWSCredentialDocSource wraps AWS credentials.
-type AWSCredentialDocSource struct {
-	Creds *credentials.Credentials
+	return AWSCredentialProvider{credentials.NewChainCredentials(providers)}
 }
 
 // GetCredentialsDoc generates AWS credentials.
-func (p AWSCredentialDocSource) GetCredentialsDoc(ctx context.Context) (bsoncore.Document, error) {
-	creds, err := p.Creds.Get(ctx)
+func (p AWSCredentialProvider) GetCredentialsDoc(ctx context.Context) (bsoncore.Document, error) {
+	creds, err := p.Cred.GetWithContext(ctx)
 	if err != nil {
 		return nil, err
 	}

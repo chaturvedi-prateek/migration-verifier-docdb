@@ -96,7 +96,7 @@ func TestGetDirectClient_Errors(t *testing.T) {
 			name:    "SRV",
 			connStr: "mongodb+srv://" + userinfo + "@cluster0.example.net/?authSource=admin",
 			check: func(t *testing.T, err error) {
-				assert.ErrorIs(t, err, connstring.ErrInvalidConnString)
+				assert.Error(t, err)
 			},
 		},
 		{

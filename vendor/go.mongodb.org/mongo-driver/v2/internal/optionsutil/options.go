@@ -7,26 +7,16 @@
 package optionsutil
 
 // Options stores internal options.
-//
-// values is held behind a pointer so that Options, and the options structs that
-// embed it, stay comparable.
-//
-// Equality is therefore by pointer identity rather than by contents: two
-// Options holding the same values are not equal, and two Options sharing a map
-// through a copy stay equal after WithValue mutates one of them. Setting an
-// internal option on an options struct changes == on that struct to compare
-// pointer identity. Use Equal for value comparison.
 type Options struct {
-	values *map[string]any
+	values map[string]any
 }
 
 // WithValue sets an option value with the associated key.
 func WithValue(opts Options, key string, option any) Options {
 	if opts.values == nil {
-		m := make(map[string]any)
-		opts.values = &m
+		opts.values = make(map[string]any)
 	}
-	(*opts.values)[key] = option
+	opts.values[key] = option
 	return opts
 }
 
@@ -35,24 +25,19 @@ func Value(opts Options, key string) any {
 	if opts.values == nil {
 		return nil
 	}
-	return (*opts.values)[key]
+	if val, ok := opts.values[key]; ok {
+		return val
+	}
+	return nil
 }
 
 // Equal compares two Options instances for equality.
 func Equal(opts1, opts2 Options) bool {
-	var m1, m2 map[string]any
-	if opts1.values != nil {
-		m1 = *opts1.values
-	}
-	if opts2.values != nil {
-		m2 = *opts2.values
-	}
-
-	if len(m1) != len(m2) {
+	if len(opts1.values) != len(opts2.values) {
 		return false
 	}
-	for key, val1 := range m1 {
-		if val2, ok := m2[key]; !ok || val1 != val2 {
+	for key, val1 := range opts1.values {
+		if val2, ok := opts2.values[key]; !ok || val1 != val2 {
 			return false
 		}
 	}

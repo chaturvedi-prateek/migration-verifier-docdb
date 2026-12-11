@@ -154,6 +154,7 @@ func (f *FindOptionsBuilder) SetLet(let any) *FindOptionsBuilder {
 // SetLimit sets the value for the Limit field. Limit is the maximum number of documents to return.
 // The default value is 0, which means that all documents matching the filter will be returned.
 // A negative limit specifies that the resulting documents should be returned in a single batch.
+// The default value is 0.
 func (f *FindOptionsBuilder) SetLimit(i int64) *FindOptionsBuilder {
 	f.Opts = append(f.Opts, func(opts *FindOptions) error {
 		opts.Limit = &i
@@ -164,9 +165,9 @@ func (f *FindOptionsBuilder) SetLimit(i int64) *FindOptionsBuilder {
 
 // SetMax sets the value for the Max field. Max is a document specifying the exclusive upper bound
 // for a specific index. The default value is nil, which means that there is no maximum value.
-func (f *FindOptionsBuilder) SetMax(maxVal any) *FindOptionsBuilder {
+func (f *FindOptionsBuilder) SetMax(max any) *FindOptionsBuilder {
 	f.Opts = append(f.Opts, func(opts *FindOptions) error {
-		opts.Max = maxVal
+		opts.Max = max
 		return nil
 	})
 	return f
@@ -187,9 +188,9 @@ func (f *FindOptionsBuilder) SetMaxAwaitTime(d time.Duration) *FindOptionsBuilde
 
 // SetMin sets the value for the Min field. Min is a document specifying the inclusive lower bound
 // for a specific index. The default value is 0, which means that there is no minimum value.
-func (f *FindOptionsBuilder) SetMin(minVal any) *FindOptionsBuilder {
+func (f *FindOptionsBuilder) SetMin(min any) *FindOptionsBuilder {
 	f.Opts = append(f.Opts, func(opts *FindOptions) error {
-		opts.Min = minVal
+		opts.Min = min
 		return nil
 	})
 	return f
@@ -359,9 +360,9 @@ func (f *FindOneOptionsBuilder) SetHint(hint any) *FindOneOptionsBuilder {
 
 // SetMax sets the value for the Max field. Sets a document specifying the exclusive upper bound
 // for a specific index. The default value is nil, which means that there is no maximum value.
-func (f *FindOneOptionsBuilder) SetMax(maxVal any) *FindOneOptionsBuilder {
+func (f *FindOneOptionsBuilder) SetMax(max any) *FindOneOptionsBuilder {
 	f.Opts = append(f.Opts, func(opts *FindOneOptions) error {
-		opts.Max = maxVal
+		opts.Max = max
 		return nil
 	})
 	return f
@@ -369,9 +370,9 @@ func (f *FindOneOptionsBuilder) SetMax(maxVal any) *FindOneOptionsBuilder {
 
 // SetMin sets the value for the Min field. Sets a document specifying the inclusive lower bound
 // for a specific index. The default value is 0, which means that there is no minimum value.
-func (f *FindOneOptionsBuilder) SetMin(minVal any) *FindOneOptionsBuilder {
+func (f *FindOneOptionsBuilder) SetMin(min any) *FindOneOptionsBuilder {
 	f.Opts = append(f.Opts, func(opts *FindOneOptions) error {
-		opts.Min = minVal
+		opts.Min = min
 		return nil
 	})
 	return f

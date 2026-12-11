@@ -18,6 +18,9 @@ import (
 )
 
 const (
+	// ecsProviderName provides a name of ECS provider
+	ecsProviderName = "ECSProvider"
+
 	awsRelativeURI = "http://169.254.170.2/"
 )
 
@@ -26,11 +29,12 @@ type ECSProvider struct {
 	AwsContainerCredentialsRelativeURIEnv EnvVar
 
 	httpClient *http.Client
+	expiration time.Time
 
 	// expiryWindow will allow the credentials to trigger refreshing prior to the credentials actually expiring.
 	// This is beneficial so expiring credentials do not cause request to fail unexpectedly due to exceptions.
 	//
-	// E.g., an ExpiryWindow of 10s would cause calls to Expired() to return true
+	// So a ExpiryWindow of 10s would cause calls to IsExpired() to return true
 	// 10 seconds before the credentials are actually expired.
 	expiryWindow time.Duration
 }
@@ -45,11 +49,11 @@ func NewECSProvider(httpClient *http.Client, expiryWindow time.Duration) *ECSPro
 	}
 }
 
-// Retrieve retrieves the keys from the AWS service.
-func (e *ECSProvider) Retrieve(ctx context.Context) (credentials.Value, error) {
+// RetrieveWithContext retrieves the keys from the AWS service.
+func (e *ECSProvider) RetrieveWithContext(ctx context.Context) (credentials.Value, error) {
 	const defaultHTTPTimeout = 10 * time.Second
 
-	var v credentials.Value
+	v := credentials.Value{ProviderName: ecsProviderName}
 
 	relativeEcsURI := e.AwsContainerCredentialsRelativeURIEnv.Get()
 	if len(relativeEcsURI) == 0 {
@@ -92,8 +96,17 @@ func (e *ECSProvider) Retrieve(ctx context.Context) (credentials.Value, error) {
 	if !v.HasKeys() {
 		return v, errors.New("failed to retrieve ECS keys")
 	}
-	v.CanExpire = true
-	v.Expires = ecsResp.Expiration.Add(-e.expiryWindow)
+	e.expiration = ecsResp.Expiration.Add(-e.expiryWindow)
 
 	return v, nil
+}
+
+// Retrieve retrieves the keys from the AWS service.
+func (e *ECSProvider) Retrieve() (credentials.Value, error) {
+	return e.RetrieveWithContext(context.Background())
+}
+
+// IsExpired returns true if the credentials are expired.
+func (e *ECSProvider) IsExpired() bool {
+	return e.expiration.Before(time.Now())
 }

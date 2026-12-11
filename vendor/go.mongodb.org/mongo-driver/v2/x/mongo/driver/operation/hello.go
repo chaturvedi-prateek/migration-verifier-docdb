@@ -599,7 +599,6 @@ func (h *Hello) command(dst []byte, desc description.SelectedServer) ([]byte, er
 		// loadBalanced=false per the load balancing spec.
 		dst = bsoncore.AppendBooleanElement(dst, "loadBalanced", true)
 	}
-	dst = bsoncore.AppendStringElement(dst, "backpressure", "2")
 
 	return dst, nil
 }

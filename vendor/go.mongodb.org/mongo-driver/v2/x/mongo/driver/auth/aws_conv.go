@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/internal/aws/credentials"
 	v4signer "go.mongodb.org/mongo-driver/v2/internal/aws/signer/v4"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
@@ -31,61 +32,57 @@ const (
 	clientDone
 )
 
-type awsSaslAdapter struct {
-	signer *v4signer.Signer
-
-	state clientState
-	nonce []byte
+type awsConversation struct {
+	state       clientState
+	valid       bool
+	nonce       []byte
+	credentials *credentials.Credentials
 }
 
-var _ SaslClient = (*awsSaslAdapter)(nil)
-
-func (a *awsSaslAdapter) Start() (string, []byte, error) {
-	step, err := a.step(nil)
-	if err != nil {
-		return MongoDBAWS, nil, err
-	}
-	return MongoDBAWS, step, nil
-}
-
-func (a *awsSaslAdapter) Next(_ context.Context, challenge []byte) ([]byte, error) {
-	step, err := a.step(challenge)
-	if err != nil {
-		return nil, err
-	}
-	return step, nil
-}
-
-func (a *awsSaslAdapter) Completed() bool {
-	return a.state == clientDone
+type serverMessage struct {
+	Nonce bson.Binary `bson:"s"`
+	Host  string      `bson:"h"`
 }
 
 const (
 	amzDateFormat       = "20060102T150405Z"
 	defaultRegion       = "us-east-1"
 	maxHostLength       = 255
-	responseNonceLength = 64
+	responceNonceLength = 64
 )
 
-// step takes a string provided from a server (or just an empty string for the
+// Step takes a string provided from a server (or just an empty string for the
 // very first conversation step) and attempts to move the authentication
 // conversation forward.  It returns a string to be sent to the server or an
 // error if the server message is invalid.  Calling Step after a conversation
 // completes is also an error.
-func (a *awsSaslAdapter) step(challenge []byte) (response []byte, err error) {
-	switch a.state {
+func (ac *awsConversation) Step(challenge []byte) (response []byte, err error) {
+	switch ac.state {
 	case clientStarting:
-		a.state = clientFirst
-		response = a.firstMsg()
+		ac.state = clientFirst
+		response = ac.firstMsg()
 	case clientFirst:
-		a.state = clientFinal
-		response, err = a.finalMsg(challenge)
+		ac.state = clientFinal
+		response, err = ac.finalMsg(challenge)
 	case clientFinal:
-		a.state = clientDone
+		ac.state = clientDone
+		ac.valid = true
 	default:
 		response, err = nil, errors.New("conversation already completed")
 	}
 	return
+}
+
+// Done returns true if the conversation is completed or has errored.
+func (ac *awsConversation) Done() bool {
+	return ac.state == clientDone
+}
+
+// Valid returns true if the conversation successfully authenticated with the
+// server, including counter-validation that the server actually has the
+// user's stored credentials.
+func (ac *awsConversation) Valid() bool {
+	return ac.valid
 }
 
 func getRegion(host string) (string, error) {
@@ -114,23 +111,20 @@ func getRegion(host string) (string, error) {
 	return region, nil
 }
 
-func (a *awsSaslAdapter) firstMsg() []byte {
+func (ac *awsConversation) firstMsg() []byte {
 	// Values are cached for use in final message parameters
-	a.nonce = make([]byte, 32)
-	_, _ = rand.Read(a.nonce)
+	ac.nonce = make([]byte, 32)
+	_, _ = rand.Read(ac.nonce)
 
 	idx, msg := bsoncore.AppendDocumentStart(nil)
 	msg = bsoncore.AppendInt32Element(msg, "p", 110)
-	msg = bsoncore.AppendBinaryElement(msg, "r", 0x00, a.nonce)
+	msg = bsoncore.AppendBinaryElement(msg, "r", 0x00, ac.nonce)
 	msg, _ = bsoncore.AppendDocumentEnd(msg, idx)
 	return msg
 }
 
-func (a *awsSaslAdapter) finalMsg(s1 []byte) ([]byte, error) {
-	var sm struct {
-		Nonce bson.Binary `bson:"s"`
-		Host  string      `bson:"h"`
-	}
+func (ac *awsConversation) finalMsg(s1 []byte) ([]byte, error) {
+	var sm serverMessage
 	err := bson.Unmarshal(s1, &sm)
 	if err != nil {
 		return nil, err
@@ -140,10 +134,10 @@ func (a *awsSaslAdapter) finalMsg(s1 []byte) ([]byte, error) {
 	if sm.Nonce.Subtype != 0x00 {
 		return nil, errors.New("server reply contained unexpected binary subtype")
 	}
-	if len(sm.Nonce.Data) != responseNonceLength {
-		return nil, fmt.Errorf("server reply nonce was not %v bytes", responseNonceLength)
+	if len(sm.Nonce.Data) != responceNonceLength {
+		return nil, fmt.Errorf("server reply nonce was not %v bytes", responceNonceLength)
 	}
-	if !bytes.HasPrefix(sm.Nonce.Data, a.nonce) {
+	if !bytes.HasPrefix(sm.Nonce.Data, ac.nonce) {
 		return nil, errors.New("server nonce did not extend client nonce")
 	}
 
@@ -152,23 +146,31 @@ func (a *awsSaslAdapter) finalMsg(s1 []byte) ([]byte, error) {
 		return nil, err
 	}
 
+	creds, err := ac.credentials.GetWithContext(context.Background())
+	if err != nil {
+		return nil, err
+	}
+
 	currentTime := time.Now().UTC()
 	body := "Action=GetCallerIdentity&Version=2011-06-15"
 
 	// Create http.Request
-	req, err := http.NewRequest("POST", "/", strings.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Host = sm.Host
+	req, _ := http.NewRequest("POST", "/", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Content-Length", "43")
+	req.Host = sm.Host
 	req.Header.Set("X-Amz-Date", currentTime.Format(amzDateFormat))
+	if len(creds.SessionToken) > 0 {
+		req.Header.Set("X-Amz-Security-Token", creds.SessionToken)
+	}
 	req.Header.Set("X-MongoDB-Server-Nonce", base64.StdEncoding.EncodeToString(sm.Nonce.Data))
 	req.Header.Set("X-MongoDB-GS2-CB-Flag", "n")
 
+	// Create signer with credentials
+	signer := v4signer.NewSigner(ac.credentials)
+
 	// Get signed header
-	_, err = a.signer.Sign(req, strings.NewReader(body), "sts", region, currentTime)
+	_, err = signer.Sign(req, strings.NewReader(body), "sts", region, currentTime)
 	if err != nil {
 		return nil, err
 	}
@@ -177,8 +179,8 @@ func (a *awsSaslAdapter) finalMsg(s1 []byte) ([]byte, error) {
 	idx, msg := bsoncore.AppendDocumentStart(nil)
 	msg = bsoncore.AppendStringElement(msg, "a", req.Header.Get("Authorization"))
 	msg = bsoncore.AppendStringElement(msg, "d", req.Header.Get("X-Amz-Date"))
-	if sessionToken := req.Header.Get("X-Amz-Security-Token"); len(sessionToken) > 0 {
-		msg = bsoncore.AppendStringElement(msg, "t", sessionToken)
+	if len(creds.SessionToken) > 0 {
+		msg = bsoncore.AppendStringElement(msg, "t", creds.SessionToken)
 	}
 	msg, _ = bsoncore.AppendDocumentEnd(msg, idx)
 

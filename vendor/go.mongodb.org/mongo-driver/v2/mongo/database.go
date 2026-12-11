@@ -25,6 +25,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/description"
+	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/operation"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/session"
 )
 
@@ -139,6 +140,7 @@ func (db *Database) Aggregate(
 		registry:       db.registry,
 		readConcern:    db.readConcern,
 		writeConcern:   db.writeConcern,
+		retryRead:      db.client.retryReads,
 		db:             db.name,
 		readSelector:   db.readSelector,
 		writeSelector:  db.writeSelector,
@@ -151,8 +153,9 @@ func (db *Database) Aggregate(
 func (db *Database) processRunCommand(
 	ctx context.Context,
 	cmd any,
+	cursorCommand bool,
 	opts ...options.Lister[options.RunCmdOptions],
-) (*driver.Operation, *session.Client, error) {
+) (*operation.Command, *session.Client, error) {
 	args, err := mongoutil.NewOptions[options.RunCmdOptions](append(defaultRunCmdOpts, opts...)...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to construct options from builder: %w", err)
@@ -193,29 +196,23 @@ func (db *Database) processRunCommand(
 		readSelect = makePinnedSelector(sess, readSelect)
 	}
 
-	retryOverload := db.client.retryReads && db.client.retryWrites
+	var op *operation.Command
+	switch cursorCommand {
+	case true:
+		cursorOpts := db.client.createBaseCursorOptions()
 
-	op := driver.Operation{
-		CommandFn: func(dst []byte, _ description.SelectedServer) ([]byte, error) {
-			return append(dst, runCmdDoc[4:len(runCmdDoc)-1]...), nil
-		},
-		Client:                    sess,
-		Clock:                     db.client.clock,
-		CommandMonitor:            db.client.monitor,
-		Database:                  db.name,
-		Deployment:                db.client.deployment,
-		ReadPreference:            args.ReadPreference,
-		Selector:                  readSelect,
-		MaxAdaptiveRetries:        db.client.effectiveAdaptiveRetries(retryOverload),
-		EnableOverloadRetargeting: db.client.enableOverloadRetargeting,
-		Crypt:                     db.client.cryptFLE,
-		ServerAPI:                 db.client.serverAPI,
-		Timeout:                   db.client.timeout,
-		Logger:                    db.client.logger,
-		Authenticator:             db.client.authenticator,
+		cursorOpts.MarshalValueEncoderFn = newEncoderFn(db.bsonOpts, db.registry)
+
+		op = operation.NewCursorCommand(runCmdDoc, cursorOpts)
+	default:
+		op = operation.NewCommand(runCmdDoc)
 	}
 
-	return &op, sess, nil
+	return op.Session(sess).CommandMonitor(db.client.monitor).
+		ServerSelector(readSelect).ClusterClock(db.client.clock).
+		Database(db.name).Deployment(db.client.deployment).
+		Crypt(db.client.cryptFLE).ReadPreference(args.ReadPreference).ServerAPI(db.client.serverAPI).
+		Timeout(db.client.timeout).Logger(db.client.logger).Authenticator(db.client.authenticator), sess, nil
 }
 
 // RunCommand executes the given command against the database.
@@ -245,16 +242,10 @@ func (db *Database) RunCommand(
 		ctx = context.Background()
 	}
 
-	op, sess, err := db.processRunCommand(ctx, runCommand, opts...)
+	op, sess, err := db.processRunCommand(ctx, runCommand, false, opts...)
 	defer closeImplicitSession(sess)
 	if err != nil {
 		return &SingleResult{err: err}
-	}
-
-	var response bsoncore.Document
-	op.ProcessResponseFn = func(_ context.Context, resp bsoncore.Document, _ driver.ResponseInfo) error {
-		response = resp
-		return nil
 	}
 
 	err = op.Execute(ctx)
@@ -263,7 +254,7 @@ func (db *Database) RunCommand(
 	return &SingleResult{
 		ctx:          ctx,
 		err:          convErr,
-		rdr:          bson.Raw(response),
+		rdr:          bson.Raw(op.Result()),
 		bsonOpts:     db.bsonOpts,
 		reg:          db.registry,
 		Acknowledged: rr.isAcknowledged(),
@@ -293,40 +284,26 @@ func (db *Database) RunCommandCursor(
 		ctx = context.Background()
 	}
 
-	op, sess, err := db.processRunCommand(ctx, runCommand, opts...)
+	op, sess, err := db.processRunCommand(ctx, runCommand, true, opts...)
 	if err != nil {
 		closeImplicitSession(sess)
 		return nil, wrapErrors(err)
-	}
-
-	retryOverload := db.client.retryReads && db.client.retryWrites
-	cursorOpts := db.client.createBaseCursorOptions(retryOverload)
-	cursorOpts.MarshalValueEncoderFn = newEncoderFn(db.bsonOpts, db.registry)
-
-	var bc *driver.BatchCursor
-	op.ProcessResponseFn = func(_ context.Context, resp bsoncore.Document, info driver.ResponseInfo) error {
-		curDoc, err := driver.ExtractCursorDocument(resp)
-		if err != nil {
-			return err
-		}
-		cursorRes, err := driver.NewCursorResponse(curDoc, info)
-		if err != nil {
-			return err
-		}
-		bc, err = driver.NewBatchCursor(cursorRes, sess, db.client.clock, cursorOpts)
-		return err
 	}
 
 	if err = op.Execute(ctx); err != nil {
 		closeImplicitSession(sess)
 		if errors.Is(err, driver.ErrNoCursor) {
 			return nil, errors.New(
-				"database response does not contain a cursor; try using RunCommand instead",
-			)
+				"database response does not contain a cursor; try using RunCommand instead")
 		}
 		return nil, wrapErrors(err)
 	}
 
+	bc, err := op.ResultCursor()
+	if err != nil {
+		closeImplicitSession(sess)
+		return nil, wrapErrors(err)
+	}
 	cursor, err := newCursorWithSession(bc, db.bsonOpts, db.registry, sess,
 		withCursorOptionClientTimeout(db.client.timeout))
 	return cursor, wrapErrors(err)
@@ -360,20 +337,13 @@ func (db *Database) Drop(ctx context.Context) error {
 
 	selector := makePinnedSelector(sess, db.writeSelector)
 
-	op := dropDatabaseOp{
-		session:       sess,
-		writeConcern:  wc,
-		monitor:       db.client.monitor,
-		selector:      selector,
-		clock:         db.client.clock,
-		database:      db.name,
-		deployment:    db.client.deployment,
-		crypt:         db.client.cryptFLE,
-		serverAPI:     db.client.serverAPI,
-		authenticator: db.client.authenticator,
-	}
+	op := operation.NewDropDatabase().
+		Session(sess).WriteConcern(wc).CommandMonitor(db.client.monitor).
+		ServerSelector(selector).ClusterClock(db.client.clock).
+		Database(db.name).Deployment(db.client.deployment).Crypt(db.client.cryptFLE).
+		ServerAPI(db.client.serverAPI).Authenticator(db.client.authenticator)
 
-	err = op.execute(ctx)
+	err = op.Execute(ctx)
 
 	var driverErr driver.Error
 	if err != nil && (!errors.As(err, &driverErr) || !driverErr.NamespaceNotFound()) {
@@ -486,13 +456,6 @@ func (db *Database) ListCollections(
 		return nil, err
 	}
 
-	retry := driver.RetryNone
-	if db.client.retryReads {
-		retry = driver.RetryOncePerCommand
-	}
-
-	cursorOpts := db.client.createBaseCursorOptions(db.client.retryReads)
-
 	var selector description.ServerSelector
 
 	selector = &serverselector.Composite{
@@ -504,47 +467,43 @@ func (db *Database) ListCollections(
 
 	selector = makeReadPrefSelector(sess, selector, db.client.localThreshold)
 
-	op := listCollectionsOp{
-		filter:                    filterDoc,
-		session:                   sess,
-		readPreference:            db.readPreference,
-		monitor:                   db.client.monitor,
-		retry:                     &retry,
-		maxAdaptiveRetries:        cursorOpts.MaxAdaptiveRetries,
-		enableOverloadRetargeting: cursorOpts.EnableOverloadRetargeting,
-		selector:                  selector,
-		clock:                     db.client.clock,
-		database:                  db.name,
-		deployment:                db.client.deployment,
-		crypt:                     db.client.cryptFLE,
-		serverAPI:                 db.client.serverAPI,
-		timeout:                   db.client.timeout,
-		authenticator:             db.client.authenticator,
-	}
+	op := operation.NewListCollections(filterDoc).
+		Session(sess).ReadPreference(db.readPreference).CommandMonitor(db.client.monitor).
+		ServerSelector(selector).ClusterClock(db.client.clock).
+		Database(db.name).Deployment(db.client.deployment).Crypt(db.client.cryptFLE).
+		ServerAPI(db.client.serverAPI).Timeout(db.client.timeout).Authenticator(db.client.authenticator)
+
+	cursorOpts := db.client.createBaseCursorOptions()
 
 	cursorOpts.MarshalValueEncoderFn = newEncoderFn(db.bsonOpts, db.registry)
 
 	if args.NameOnly != nil {
-		op.nameOnly = args.NameOnly
+		op = op.NameOnly(*args.NameOnly)
 	}
 	if args.BatchSize != nil {
 		cursorOpts.BatchSize = *args.BatchSize
-		op.batchSize = args.BatchSize
+		op = op.BatchSize(*args.BatchSize)
 	}
 	if args.AuthorizedCollections != nil {
-		op.authorizedCollections = args.AuthorizedCollections
+		op = op.AuthorizedCollections(*args.AuthorizedCollections)
 	}
 	if rawData, ok := optionsutil.Value(args.Internal, "rawData").(bool); ok {
-		op.rawData = &rawData
+		op = op.RawData(rawData)
 	}
 
-	err = op.execute(ctx)
+	retry := driver.RetryNone
+	if db.client.retryReads {
+		retry = driver.RetryOncePerCommand
+	}
+	op = op.Retry(retry)
+
+	err = op.Execute(ctx)
 	if err != nil {
 		closeImplicitSession(sess)
 		return nil, wrapErrors(err)
 	}
 
-	bc, err := op.result(cursorOpts)
+	bc, err := op.Result(cursorOpts)
 	if err != nil {
 		closeImplicitSession(sess)
 		return nil, wrapErrors(err)
@@ -773,7 +732,7 @@ func (db *Database) createCollectionWithEncryptedFields(
 		return err
 	}
 
-	op.encryptedFields = efBSON
+	op.EncryptedFields(efBSON)
 	if err := db.executeCreateOperation(ctx, op); err != nil {
 		return err
 	}
@@ -802,30 +761,26 @@ func (db *Database) createCollection(
 func (db *Database) createCollectionOperation(
 	name string,
 	opts ...options.Lister[options.CreateCollectionOptions],
-) (*createOp, error) {
+) (*operation.Create, error) {
 	args, err := mongoutil.NewOptions[options.CreateCollectionOptions](opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to construct options from builder: %w", err)
 	}
 
-	op := &createOp{
-		collectionName: &name,
-		serverAPI:      db.client.serverAPI,
-		authenticator:  db.client.authenticator,
-	}
+	op := operation.NewCreate(name).ServerAPI(db.client.serverAPI).Authenticator(db.client.authenticator)
 
 	if args.Capped != nil {
-		op.capped = args.Capped
+		op.Capped(*args.Capped)
 	}
 	if args.Collation != nil {
-		op.collation = bsoncore.Document(toDocument(args.Collation))
+		op.Collation(bsoncore.Document(toDocument(args.Collation)))
 	}
 	if args.ChangeStreamPreAndPostImages != nil {
 		csppi, err := marshal(args.ChangeStreamPreAndPostImages, db.bsonOpts, db.registry)
 		if err != nil {
 			return nil, err
 		}
-		op.changeStreamPreAndPostImages = csppi
+		op.ChangeStreamPreAndPostImages(csppi)
 	}
 	if args.DefaultIndexOptions != nil {
 		defaultIndexArgs, err := mongoutil.NewOptions[options.DefaultIndexOptions](args.DefaultIndexOptions)
@@ -848,36 +803,36 @@ func (db *Database) createCollectionOperation(
 			return nil, err
 		}
 
-		op.indexOptionDefaults = doc
+		op.IndexOptionDefaults(doc)
 	}
 	if args.MaxDocuments != nil {
-		op.max = args.MaxDocuments
+		op.Max(*args.MaxDocuments)
 	}
 	if args.SizeInBytes != nil {
-		op.size = args.SizeInBytes
+		op.Size(*args.SizeInBytes)
 	}
 	if args.StorageEngine != nil {
 		storageEngine, err := marshal(args.StorageEngine, db.bsonOpts, db.registry)
 		if err != nil {
 			return nil, err
 		}
-		op.storageEngine = storageEngine
+		op.StorageEngine(storageEngine)
 	}
 	if args.ValidationAction != nil {
-		op.validationAction = args.ValidationAction
+		op.ValidationAction(*args.ValidationAction)
 	}
 	if args.ValidationLevel != nil {
-		op.validationLevel = args.ValidationLevel
+		op.ValidationLevel(*args.ValidationLevel)
 	}
 	if args.Validator != nil {
 		validator, err := marshal(args.Validator, db.bsonOpts, db.registry)
 		if err != nil {
 			return nil, err
 		}
-		op.validator = validator
+		op.Validator(validator)
 	}
 	if args.ExpireAfterSeconds != nil {
-		op.expireAfterSeconds = args.ExpireAfterSeconds
+		op.ExpireAfterSeconds(*args.ExpireAfterSeconds)
 	}
 	if args.TimeSeriesOptions != nil {
 		timeSeriesArgs, err := mongoutil.NewOptions[options.TimeSeriesOptions](args.TimeSeriesOptions)
@@ -912,14 +867,14 @@ func (db *Database) createCollectionOperation(
 			return nil, err
 		}
 
-		op.timeSeries = doc
+		op.TimeSeries(doc)
 	}
 	if args.ClusteredIndex != nil {
 		clusteredIndex, err := marshal(args.ClusteredIndex, db.bsonOpts, db.registry)
 		if err != nil {
 			return nil, err
 		}
-		op.clusteredIndex = clusteredIndex
+		op.ClusteredIndex(clusteredIndex)
 	}
 
 	return op, nil
@@ -947,26 +902,23 @@ func (db *Database) CreateView(ctx context.Context, viewName, viewOn string, pip
 		return err
 	}
 
-	op := &createOp{
-		collectionName: &viewName,
-		viewOn:         &viewOn,
-		pipeline:       pipelineArray,
-		serverAPI:      db.client.serverAPI,
-		authenticator:  db.client.authenticator,
-	}
+	op := operation.NewCreate(viewName).
+		ViewOn(viewOn).
+		Pipeline(pipelineArray).
+		ServerAPI(db.client.serverAPI).Authenticator(db.client.authenticator)
 	args, err := mongoutil.NewOptions(opts...)
 	if err != nil {
 		return fmt.Errorf("failed to construct options from builder: %w", err)
 	}
 
 	if args.Collation != nil {
-		op.collation = bsoncore.Document(toDocument(args.Collation))
+		op.Collation(bsoncore.Document(toDocument(args.Collation)))
 	}
 
 	return db.executeCreateOperation(ctx, op)
 }
 
-func (db *Database) executeCreateOperation(ctx context.Context, op *createOp) error {
+func (db *Database) executeCreateOperation(ctx context.Context, op *operation.Create) error {
 	sess := sessionFromContext(ctx)
 	if sess == nil && db.client.sessionPool != nil {
 		sess = session.NewImplicitClientSession(db.client.sessionPool, db.client.id)
@@ -987,16 +939,16 @@ func (db *Database) executeCreateOperation(ctx context.Context, op *createOp) er
 	}
 
 	selector := makePinnedSelector(sess, db.writeSelector)
-	op.session = sess
-	op.writeConcern = wc
-	op.monitor = db.client.monitor
-	op.selector = selector
-	op.clock = db.client.clock
-	op.database = db.name
-	op.deployment = db.client.deployment
-	op.crypt = db.client.cryptFLE
+	op = op.Session(sess).
+		WriteConcern(wc).
+		CommandMonitor(db.client.monitor).
+		ServerSelector(selector).
+		ClusterClock(db.client.clock).
+		Database(db.name).
+		Deployment(db.client.deployment).
+		Crypt(db.client.cryptFLE)
 
-	return wrapErrors(op.execute(ctx))
+	return wrapErrors(op.Execute(ctx))
 }
 
 // GridFSBucket is used to construct a GridFS bucket which can be used as a

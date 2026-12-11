@@ -15,8 +15,6 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/event"
-	"go.mongodb.org/mongo-driver/v2/internal/credutil"
-	"go.mongodb.org/mongo-driver/v2/internal/handshake/operation"
 	"go.mongodb.org/mongo-driver/v2/internal/logger"
 	"go.mongodb.org/mongo-driver/v2/internal/optionsutil"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -24,6 +22,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/auth"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/description"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/ocsp"
+	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/operation"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/session"
 )
 
@@ -95,44 +94,36 @@ func convertOIDCArgs(args *driver.OIDCArgs) *options.OIDCArgs {
 
 // ConvertCreds takes an [options.Credential] and returns the equivalent
 // [driver.Cred].
-func ConvertCreds(credOpts *options.Credential) *driver.Cred {
-	if credOpts == nil {
+func ConvertCreds(cred *options.Credential) *driver.Cred {
+	if cred == nil {
 		return nil
 	}
 
 	var oidcMachineCallback auth.OIDCCallback
-	if credOpts.OIDCMachineCallback != nil {
+	if cred.OIDCMachineCallback != nil {
 		oidcMachineCallback = func(ctx context.Context, args *driver.OIDCArgs) (*driver.OIDCCredential, error) {
-			credOpts, err := credOpts.OIDCMachineCallback(ctx, convertOIDCArgs(args))
-			return (*driver.OIDCCredential)(credOpts), err
-		}
-	}
-
-	var oidcHumanCallback auth.OIDCCallback
-	if credOpts.OIDCHumanCallback != nil {
-		oidcHumanCallback = func(ctx context.Context, args *driver.OIDCArgs) (*driver.OIDCCredential, error) {
-			cred, err := credOpts.OIDCHumanCallback(ctx, convertOIDCArgs(args))
+			cred, err := cred.OIDCMachineCallback(ctx, convertOIDCArgs(args))
 			return (*driver.OIDCCredential)(cred), err
 		}
 	}
 
-	cred := &auth.Cred{
-		Source:              credOpts.AuthSource,
-		Username:            credOpts.Username,
-		Password:            credOpts.Password,
-		PasswordSet:         credOpts.PasswordSet,
-		Props:               credOpts.AuthMechanismProperties,
-		OIDCMachineCallback: oidcMachineCallback,
-		OIDCHumanCallback:   oidcHumanCallback,
-	}
-
-	if credOpts.AWSCredentialsProvider != nil {
-		cred.AWSCredentialsProvider = credutil.AWSOptionsProvider{
-			Provider: credOpts.AWSCredentialsProvider,
+	var oidcHumanCallback auth.OIDCCallback
+	if cred.OIDCHumanCallback != nil {
+		oidcHumanCallback = func(ctx context.Context, args *driver.OIDCArgs) (*driver.OIDCCredential, error) {
+			cred, err := cred.OIDCHumanCallback(ctx, convertOIDCArgs(args))
+			return (*driver.OIDCCredential)(cred), err
 		}
 	}
 
-	return cred
+	return &auth.Cred{
+		Source:              cred.AuthSource,
+		Username:            cred.Username,
+		Password:            cred.Password,
+		PasswordSet:         cred.PasswordSet,
+		Props:               cred.AuthMechanismProperties,
+		OIDCMachineCallback: oidcMachineCallback,
+		OIDCHumanCallback:   oidcHumanCallback,
+	}
 }
 
 // NewConfig will translate data from client options into a topology config for
@@ -151,8 +142,7 @@ func NewConfig(opts *options.ClientOptions, clock *session.ClusterClock) (*Confi
 			return nil, fmt.Errorf("error creating authenticator: %w", err)
 		}
 	}
-	return NewAuthenticatorConfig(
-		authenticator,
+	return NewAuthenticatorConfig(authenticator,
 		WithAuthConfigClock(clock),
 		WithAuthConfigClientOptions(opts),
 	)
@@ -467,14 +457,6 @@ func NewAuthenticatorConfig(authenticator driver.Authenticator, clientOpts ...Au
 		)
 	}
 
-	// Disable certificate revocation checking entirely.
-	if opts.DisableCertificateRevocationCheck != nil {
-		connOpts = append(
-			connOpts,
-			WithDisableCertificateRevocationCheck(func(bool) bool { return *opts.DisableCertificateRevocationCheck }),
-		)
-	}
-
 	// LoadBalanced
 	if opts.LoadBalanced != nil {
 		cfgp.LoadBalanced = *opts.LoadBalanced
@@ -505,8 +487,7 @@ func NewAuthenticatorConfig(authenticator driver.Authenticator, clientOpts ...Au
 	serverOpts = append(
 		serverOpts,
 		WithClock(func(*session.ClusterClock) *session.ClusterClock { return clock }),
-		WithConnectionOptions(func(...ConnectionOption) []ConnectionOption { return connOpts }),
-	)
+		WithConnectionOptions(func(...ConnectionOption) []ConnectionOption { return connOpts }))
 
 	cfgp.ServerOpts = serverOpts
 

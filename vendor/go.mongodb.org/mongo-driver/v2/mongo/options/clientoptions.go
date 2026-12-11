@@ -112,15 +112,10 @@ type Credential struct {
 	AuthMechanismProperties map[string]string
 	AuthSource              string
 	Username                string
-
-	// Password is the password to authenticate with. It is stored in plaintext
-	// and is not redacted by any representation of this struct, so it must not
-	// be logged or included in any other I/O.
-	Password               string
-	PasswordSet            bool
-	OIDCMachineCallback    OIDCCallback
-	OIDCHumanCallback      OIDCCallback
-	AWSCredentialsProvider AWSCredentialsProvider
+	Password                string
+	PasswordSet             bool
+	OIDCMachineCallback     OIDCCallback
+	OIDCHumanCallback       OIDCCallback
 }
 
 // OIDCCallback is the type for both Human and Machine Callback flows.
@@ -139,26 +134,6 @@ type OIDCCredential struct {
 	AccessToken  string
 	ExpiresAt    *time.Time
 	RefreshToken *string
-}
-
-// AWSCredentialsProvider is the interface used to retrieve AWS credentials.
-//
-// To adapt an AWS SDK v2 credentials provider, use awsauth.NewCredentialsProvider
-// from the go.mongodb.org/mongo-driver/ext/awsauth module, which returns a value
-// satisfying this interface.
-type AWSCredentialsProvider interface {
-	Retrieve(context.Context) (AWSCredentials, error)
-}
-
-// AWSCredentials represents AWS credentials.
-type AWSCredentials = struct {
-	AccessKeyID     string
-	SecretAccessKey string
-	SessionToken    string
-	Source          string
-	CanExpire       bool
-	Expires         time.Time
-	AccountID       string
 }
 
 // IDPInfo contains the information needed to perform OIDC authentication with
@@ -273,49 +248,45 @@ type DriverInfo struct {
 // can be set through the ClientOptions setter functions. See each function for
 // documentation.
 type ClientOptions struct {
-	AppName                           *string
-	Auth                              *Credential
-	AutoEncryptionOptions             *AutoEncryptionOptions
-	ConnectTimeout                    *time.Duration
-	Compressors                       []string
-	Dialer                            ContextDialer
-	Direct                            *bool
-	DisableCertificateRevocationCheck *bool
-	DisableOCSPEndpointCheck          *bool
-	DriverInfo                        *DriverInfo
-	HeartbeatInterval                 *time.Duration
-	Hosts                             []string
-	HTTPClient                        *http.Client
-	LoadBalanced                      *bool
-	LocalThreshold                    *time.Duration
-	LoggerOptions                     *LoggerOptions
-	MaxConnIdleTime                   *time.Duration
-	MaxPoolSize                       *uint64
-	MinPoolSize                       *uint64
-	MaxConnecting                     *uint64
-	PoolMonitor                       *event.PoolMonitor
-	Monitor                           *event.CommandMonitor
-	ServerMonitor                     *event.ServerMonitor
-	ReadConcern                       *readconcern.ReadConcern
-	ReadPreference                    *readpref.ReadPref
-	BSONOptions                       *BSONOptions
-	Registry                          *bson.Registry
-	ReplicaSet                        *string
-	RetryReads                        *bool
-	RetryWrites                       *bool
-	ServerAPIOptions                  *ServerAPIOptions
-	ServerMonitoringMode              *string
-	ServerSelectionTimeout            *time.Duration
-	SRVMaxHosts                       *int
-	SRVServiceName                    *string
-	Timeout                           *time.Duration
-	TLSConfig                         *tls.Config
-	WriteConcern                      *writeconcern.WriteConcern
-	ZlibLevel                         *int
-	ZstdLevel                         *int
-
-	MaxAdaptiveRetries        *uint
-	EnableOverloadRetargeting *bool
+	AppName                  *string
+	Auth                     *Credential
+	AutoEncryptionOptions    *AutoEncryptionOptions
+	ConnectTimeout           *time.Duration
+	Compressors              []string
+	Dialer                   ContextDialer
+	Direct                   *bool
+	DisableOCSPEndpointCheck *bool
+	DriverInfo               *DriverInfo
+	HeartbeatInterval        *time.Duration
+	Hosts                    []string
+	HTTPClient               *http.Client
+	LoadBalanced             *bool
+	LocalThreshold           *time.Duration
+	LoggerOptions            *LoggerOptions
+	MaxConnIdleTime          *time.Duration
+	MaxPoolSize              *uint64
+	MinPoolSize              *uint64
+	MaxConnecting            *uint64
+	PoolMonitor              *event.PoolMonitor
+	Monitor                  *event.CommandMonitor
+	ServerMonitor            *event.ServerMonitor
+	ReadConcern              *readconcern.ReadConcern
+	ReadPreference           *readpref.ReadPref
+	BSONOptions              *BSONOptions
+	Registry                 *bson.Registry
+	ReplicaSet               *string
+	RetryReads               *bool
+	RetryWrites              *bool
+	ServerAPIOptions         *ServerAPIOptions
+	ServerMonitoringMode     *string
+	ServerSelectionTimeout   *time.Duration
+	SRVMaxHosts              *int
+	SRVServiceName           *string
+	Timeout                  *time.Duration
+	TLSConfig                *tls.Config
+	WriteConcern             *writeconcern.WriteConcern
+	ZlibLevel                *int
+	ZstdLevel                *int
 
 	// Crypt specifies a custom driver.Crypt to be used to encrypt and decrypt documents. The default is no
 	// encryption.
@@ -448,8 +419,7 @@ func setURIOpts(uri string, opts *ClientOptions) error {
 
 		mode, err := readpref.ModeFromString(connString.ReadPreference)
 		if err != nil {
-			// ModeFromString quotes its argument, which came from the URI.
-			return errors.New("invalid read preference")
+			return err
 		}
 
 		opts.ReadPreference, err = readpref.New(mode, readPrefOpts...)
@@ -464,14 +434,6 @@ func setURIOpts(uri string, opts *ClientOptions) error {
 
 	if connString.RetryReadsSet {
 		opts.RetryReads = &connString.RetryReads
-	}
-
-	if connString.MaxAdaptiveRetriesSet {
-		opts.MaxAdaptiveRetries = &connString.MaxAdaptiveRetries
-	}
-
-	if connString.EnableOverloadRetargetingSet {
-		opts.EnableOverloadRetargeting = &connString.EnableOverloadRetargeting
 	}
 
 	if connString.ReplicaSet != "" {
@@ -551,10 +513,6 @@ func setURIOpts(uri string, opts *ClientOptions) error {
 		opts.ZstdLevel = &connString.ZstdLevel
 	}
 
-	if connString.SSLDisableCertificateRevocationCheckSet {
-		opts.DisableCertificateRevocationCheck = &connString.SSLDisableCertificateRevocationCheck
-	}
-
 	if connString.SSLDisableOCSPEndpointCheckSet {
 		opts.DisableOCSPEndpointCheck = &connString.SSLDisableOCSPEndpointCheck
 	}
@@ -568,9 +526,6 @@ func setURIOpts(uri string, opts *ClientOptions) error {
 
 // GetURI returns the original URI used to configure the ClientOptions instance.
 // If ApplyURI was not called during construction, this returns "".
-//
-// The returned URI is not redacted: a connection string routinely carries a
-// password in plaintext. Do not log it or include it in any other I/O.
 func (c *ClientOptions) GetURI() string {
 	if c != nil && c.connString != nil {
 		return c.connString.Original
@@ -638,44 +593,12 @@ func (c *ClientOptions) Validate() error {
 		}
 	}
 
-	// tlsDisableCertificateRevocationCheck conflicts with tlsInsecure and with
-	// tlsDisableOCSPEndpointCheck whenever both are present, whatever values they hold.
-	if c.DisableCertificateRevocationCheck != nil {
-		if c.DisableOCSPEndpointCheck != nil {
-			return errors.New("tlsDisableOCSPEndpointCheck cannot be used with tlsDisableCertificateRevocationCheck")
-		}
-
-		// A tls.Config cannot distinguish InsecureSkipVerify being set to false from it never
-		// having been set, so fall back to the connection string when there is one.
-		insecureSet := c.TLSConfig != nil && c.TLSConfig.InsecureSkipVerify
-		if c.connString != nil && c.connString.SSLInsecureSet {
-			insecureSet = true
-		}
-		if insecureSet {
-			return errors.New("sslInsecure/tlsInsecure cannot be used with tlsDisableCertificateRevocationCheck")
-		}
-	}
-
 	if mode := c.ServerMonitoringMode; mode != nil && !connstring.IsValidServerMonitoringMode(*mode) {
 		return fmt.Errorf("invalid server monitoring mode: %q", *mode)
 	}
 
 	if to := c.Timeout; to != nil && *to < 0 {
 		return fmt.Errorf(`invalid value %q for "Timeout": value must be positive`, *to)
-	}
-
-	// PLAIN Validation
-	//
-	// The SASL PLAIN payload uses NUL characters as field separators, so a NUL
-	// in the username or password could change how the server parses the
-	// credential. Reject it before any authentication command is sent.
-	if c.Auth != nil && strings.EqualFold(c.Auth.AuthMechanism, auth.PLAIN) {
-		if strings.ContainsRune(c.Auth.Username, 0) {
-			return fmt.Errorf("username for the %s auth mechanism cannot contain NUL characters", auth.PLAIN)
-		}
-		if strings.ContainsRune(c.Auth.Password, 0) {
-			return fmt.Errorf("password for the %s auth mechanism cannot contain NUL characters", auth.PLAIN)
-		}
 	}
 
 	// OIDC Validation
@@ -699,7 +622,7 @@ func (c *ClientOptions) Validate() error {
 			switch prop {
 			case auth.AllowedHostsProp, auth.EnvironmentProp, auth.ResourceProp:
 			default:
-				return errors.New("auth mechanism property is not valid for MONGODB-OIDC")
+				return fmt.Errorf("auth mechanism property %q is not valid for MONGODB-OIDC", prop)
 			}
 		}
 
@@ -725,7 +648,7 @@ func (c *ClientOptions) Validate() error {
 					return fmt.Errorf("must not specify username for %s %q", env, auth.EnvironmentProp)
 				}
 			default:
-				return fmt.Errorf("the %q value is not supported for MONGODB-OIDC", auth.EnvironmentProp)
+				return fmt.Errorf("the %s %q is not supported for MONGODB-OIDC", env, auth.EnvironmentProp)
 			}
 		}
 	}
@@ -734,7 +657,8 @@ func (c *ClientOptions) Validate() error {
 }
 
 // ApplyURI parses the given URI and sets options accordingly. The URI can contain host names, IPv4/IPv6 literals, or
-// an SRV record that will be resolved when the Client is created.
+// an SRV record that will be resolved when the Client is created. When using an SRV record, TLS support is
+// implicitly enabled. Specify the "tls=false" URI option to override this.
 //
 // If the connection string contains any options that have previously been set, it will overwrite them. Options that
 // correspond to multiple URI parameters, such as WriteConcern, will be completely overwritten if any of the query
@@ -746,24 +670,6 @@ func (c *ClientOptions) Validate() error {
 //
 // For more information about the URI format, see https://www.mongodb.com/docs/manual/reference/connection-string/. See
 // mongo.Connect documentation for examples of using URIs for different Client configurations.
-//
-// # Implicit TLS
-//
-// TLS is enabled implicitly when the URI uses the "mongodb+srv" scheme, or when any of the following URI options is
-// present, whatever value it is set to:
-//
-//	tlsCAFile (sslCertificateAuthorityFile)
-//	tlsCertificateKeyFile (sslClientCertificateKeyFile)
-//	tlsCertificateFile
-//	tlsPrivateKeyFile
-//	tlsDisableOCSPEndpointCheck
-//	tlsDisableCertificateRevocationCheck
-//
-// The value is not consulted: "tlsDisableOCSPEndpointCheck=false" enables TLS just as "=true" does.
-//
-// The "tls=false" URI option overrides implicit enablement. With the "mongodb+srv" scheme it always does. When TLS
-// was enabled by one of the options listed above, it does so only if it appears later in the connection string than
-// that option.
 func (c *ClientOptions) ApplyURI(uri string) *ClientOptions {
 	if c.err != nil {
 		return c
@@ -1050,28 +956,6 @@ func (c *ClientOptions) SetRetryReads(b bool) *ClientOptions {
 	return c
 }
 
-// SetMaxAdaptiveRetries specifies the maximum number of times the driver should retry operations that fail with a
-// server side overload error. MaxAdaptiveRetries can also be set through the "maxAdaptiveRetries" URI option
-// (e.g. "maxAdaptiveRetries=5").
-//
-// This option works with MongoDB Atlas Server Version 9.0 and above.
-func (c *ClientOptions) SetMaxAdaptiveRetries(n uint) *ClientOptions {
-	c.MaxAdaptiveRetries = &n
-
-	return c
-}
-
-// SetEnableOverloadRetargeting specifies whether the driver should enable overload retargeting for operations that fail
-// with a server side overload error. EnableOverloadRetargeting can also be set through the "enableOverloadRetargeting"
-// URI option (e.g. "enableOverloadRetargeting=true").
-//
-// This option works with MongoDB Atlas Server Version 9.0 and above.
-func (c *ClientOptions) SetEnableOverloadRetargeting(b bool) *ClientOptions {
-	c.EnableOverloadRetargeting = &b
-
-	return c
-}
-
 // SetServerSelectionTimeout specifies how long the driver will wait to find an available, suitable server to execute an
 // operation. This can also be set through the "serverSelectionTimeoutMS" URI option (e.g.
 // "serverSelectionTimeoutMS=30000"). The default value is 30 seconds.
@@ -1185,25 +1069,6 @@ func (c *ClientOptions) SetAutoEncryptionOptions(aeopts *AutoEncryptionOptions) 
 	return c
 }
 
-// SetDisableCertificateRevocationCheck specifies whether or not the driver should check the revocation status of
-// certificates presented by the server.
-//
-// If set to true, the driver will not check certificate revocation status via OCSP. If set to false, the driver
-// checks revocation status and reaches out to OCSP responders when needed.
-//
-// Certificate chain and hostname verification are unaffected, so this is a narrower relaxation than tlsInsecure,
-// which disables certificate verification entirely.
-//
-// This can also be set through the tlsDisableCertificateRevocationCheck URI option. The default value is false.
-//
-// This option must not be combined with tlsInsecure or tlsDisableOCSPEndpointCheck. If either of those was
-// supplied, doing so is an error.
-func (c *ClientOptions) SetDisableCertificateRevocationCheck(disableCheck bool) *ClientOptions {
-	c.DisableCertificateRevocationCheck = &disableCheck
-
-	return c
-}
-
 // SetDisableOCSPEndpointCheck specifies whether or not the driver should reach out to OCSP responders to verify the
 // certificate status for certificates presented by the server that contain a list of OCSP responders.
 //
@@ -1270,7 +1135,7 @@ func (c *ClientOptions) SetDriverInfo(info *DriverInfo) *ClientOptions {
 func addCACertFromFile(cfg *tls.Config, file string) error {
 	data, err := ioutil.ReadFile(file)
 	if err != nil {
-		return errors.New("failed to read the TLS CA file")
+		return err
 	}
 
 	if cfg.RootCAs == nil {
@@ -1286,11 +1151,11 @@ func addCACertFromFile(cfg *tls.Config, file string) error {
 func addClientCertFromSeparateFiles(cfg *tls.Config, keyFile, certFile, keyPassword string) (string, error) {
 	keyData, err := ioutil.ReadFile(keyFile)
 	if err != nil {
-		return "", errors.New("failed to read the TLS client certificate key file")
+		return "", err
 	}
 	certData, err := ioutil.ReadFile(certFile)
 	if err != nil {
-		return "", errors.New("failed to read the TLS client certificate file")
+		return "", err
 	}
 
 	keySize := len(keyData)
@@ -1315,7 +1180,7 @@ func addClientCertFromSeparateFiles(cfg *tls.Config, keyFile, certFile, keyPassw
 func addClientCertFromConcatenatedFile(cfg *tls.Config, certKeyFile, keyPassword string) (string, error) {
 	data, err := ioutil.ReadFile(certKeyFile)
 	if err != nil {
-		return "", errors.New("failed to read the TLS client certificate key file")
+		return "", err
 	}
 
 	return addClientCertFromBytes(cfg, data, keyPassword)

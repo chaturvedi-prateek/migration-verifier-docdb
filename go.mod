@@ -1,6 +1,6 @@
 module github.com/10gen/migration-verifier
 
-go 1.27
+go 1.26
 
 require (
 	github.com/ccoveille/go-safecast/v2 v2.0.1
@@ -108,3 +108,8 @@ require (
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 	howett.net/plist v1.0.2-0.20250314012144-ee69052608d9 // indirect
 )
+
+// Keep the DocumentDB and MongoDB 4.0-4.2 wire-compatible driver. Upstream
+// dependencies may declare newer versions, but this fork’s supported floor
+// remains driver v2.5.0.
+replace go.mongodb.org/mongo-driver/v2 => go.mongodb.org/mongo-driver/v2 v2.5.0

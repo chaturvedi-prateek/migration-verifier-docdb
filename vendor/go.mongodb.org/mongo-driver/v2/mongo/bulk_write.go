@@ -17,6 +17,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/description"
+	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/operation"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/session"
 )
 
@@ -68,10 +69,7 @@ func (bw *bulkWrite) execute(ctx context.Context) error {
 
 		bw.mergeResults(batchRes)
 
-		if batchErr.WriteConcernError != nil {
-			bwErr.WriteConcernError = batchErr.WriteConcernError
-		}
-
+		bwErr.WriteConcernError = batchErr.WriteConcernError
 		bwErr.Labels = append(bwErr.Labels, batchErr.Labels...)
 
 		bwErr.WriteErrors = append(bwErr.WriteErrors, batchErr.WriteErrors...)
@@ -186,9 +184,7 @@ func (bw *bulkWrite) runInsert(ctx context.Context, batch bulkWriteBatch) (inser
 		docs[i] = doc
 	}
 
-	maxAdaptiveRetries := bw.collection.client.effectiveAdaptiveRetries(bw.collection.client.retryWrites)
-
-	op := insertOp{
+	op := insert{
 		documents:     docs,
 		session:       bw.session,
 		writeConcern:  bw.writeConcern,
@@ -203,15 +199,12 @@ func (bw *bulkWrite) runInsert(ctx context.Context, batch bulkWriteBatch) (inser
 		timeout:       bw.collection.client.timeout,
 		logger:        bw.collection.client.logger,
 		authenticator: bw.collection.client.authenticator,
-
-		maxAdaptiveRetries:        maxAdaptiveRetries,
-		enableOverloadRetargeting: bw.collection.client.enableOverloadRetargeting,
 	}
 
 	if bw.comment != nil {
 		comment, err := marshalValue(bw.comment, bw.collection.bsonOpts, bw.collection.registry)
 		if err != nil {
-			return op.result(), err
+			return op.Result(), err
 		}
 		op.comment = comment
 	}
@@ -235,12 +228,12 @@ func (bw *bulkWrite) runInsert(ctx context.Context, batch bulkWriteBatch) (inser
 		op.additionalCmd = bw.additionalCmd
 	}
 
-	err := op.execute(ctx)
+	err := op.Execute(ctx)
 
-	return op.result(), err
+	return op.Result(), err
 }
 
-func (bw *bulkWrite) runDelete(ctx context.Context, batch bulkWriteBatch) (deleteResult, error) {
+func (bw *bulkWrite) runDelete(ctx context.Context, batch bulkWriteBatch) (operation.DeleteResult, error) {
 	docs := make([]bsoncore.Document, len(batch.models))
 	var i int
 	var hasHint bool
@@ -257,8 +250,7 @@ func (bw *bulkWrite) runDelete(ctx context.Context, batch bulkWriteBatch) (delet
 				converted.Hint,
 				true,
 				bw.collection.bsonOpts,
-				bw.collection.registry,
-			)
+				bw.collection.registry)
 			hasHint = hasHint || (converted.Hint != nil)
 		case *DeleteManyModel:
 			doc, err = createDeleteDoc(
@@ -267,74 +259,55 @@ func (bw *bulkWrite) runDelete(ctx context.Context, batch bulkWriteBatch) (delet
 				converted.Hint,
 				false,
 				bw.collection.bsonOpts,
-				bw.collection.registry,
-			)
+				bw.collection.registry)
 			hasHint = hasHint || (converted.Hint != nil)
 		}
 
 		if err != nil {
-			return deleteResult{}, err
+			return operation.DeleteResult{}, err
 		}
 
 		docs[i] = doc
 		i++
 	}
 
-	retry := driver.RetryNone
-	if bw.collection.client.retryWrites && batch.canRetry {
-		retry = driver.RetryOncePerCommand
-	}
-
-	maxAdaptiveRetries := bw.collection.client.effectiveAdaptiveRetries(bw.collection.client.retryWrites)
-
-	op := &deleteOp{
-		deletes:                   docs,
-		session:                   bw.session,
-		writeConcern:              bw.writeConcern,
-		monitor:                   bw.collection.client.monitor,
-		selector:                  bw.selector,
-		clock:                     bw.collection.client.clock,
-		database:                  bw.collection.db.name,
-		collection:                bw.collection.name,
-		retry:                     &retry,
-		maxAdaptiveRetries:        maxAdaptiveRetries,
-		enableOverloadRetargeting: bw.collection.client.enableOverloadRetargeting,
-		deployment:                bw.collection.client.deployment,
-		crypt:                     bw.collection.client.cryptFLE,
-		hint:                      &hasHint,
-		serverAPI:                 bw.collection.client.serverAPI,
-		timeout:                   bw.collection.client.timeout,
-		logger:                    bw.collection.client.logger,
-		authenticator:             bw.collection.client.authenticator,
-	}
+	op := operation.NewDelete(docs...).
+		Session(bw.session).WriteConcern(bw.writeConcern).CommandMonitor(bw.collection.client.monitor).
+		ServerSelector(bw.selector).ClusterClock(bw.collection.client.clock).
+		Database(bw.collection.db.name).Collection(bw.collection.name).
+		Deployment(bw.collection.client.deployment).Crypt(bw.collection.client.cryptFLE).Hint(hasHint).
+		ServerAPI(bw.collection.client.serverAPI).Timeout(bw.collection.client.timeout).
+		Logger(bw.collection.client.logger).Authenticator(bw.collection.client.authenticator)
 	if bw.comment != nil {
 		comment, err := marshalValue(bw.comment, bw.collection.bsonOpts, bw.collection.registry)
 		if err != nil {
-			return op.result(), err
+			return op.Result(), err
 		}
-		op.comment = comment
+		op.Comment(comment)
 	}
 	if bw.let != nil {
 		let, err := marshal(bw.let, bw.collection.bsonOpts, bw.collection.registry)
 		if err != nil {
-			return deleteResult{}, err
+			return operation.DeleteResult{}, err
 		}
-		op.let = let
+		op = op.Let(let)
 	}
 	if bw.ordered != nil {
-		op.ordered = bw.ordered
+		op = op.Ordered(*bw.ordered)
 	}
+	retry := driver.RetryNone
+	if bw.collection.client.retryWrites && batch.canRetry {
+		retry = driver.RetryOncePerCommand
+	}
+	op = op.Retry(retry)
 
 	if bw.rawData != nil {
-		op.rawData = bw.rawData
-	}
-	if len(bw.additionalCmd) > 0 {
-		op.additionalCmd = bw.additionalCmd
+		op.RawData(*bw.rawData)
 	}
 
-	err := op.execute(ctx)
+	err := op.Execute(ctx)
 
-	return op.result(), err
+	return op.Result(), err
 }
 
 func createDeleteDoc(
@@ -378,7 +351,7 @@ func createDeleteDoc(
 	return doc, nil
 }
 
-func (bw *bulkWrite) runUpdate(ctx context.Context, batch bulkWriteBatch) (updateResult, error) {
+func (bw *bulkWrite) runUpdate(ctx context.Context, batch bulkWriteBatch) (operation.UpdateResult, error) {
 	docs := make([]bsoncore.Document, len(batch.models))
 	var hasHint bool
 	var hasArrayFilters bool
@@ -425,70 +398,56 @@ func (bw *bulkWrite) runUpdate(ctx context.Context, batch bulkWriteBatch) (updat
 			hasArrayFilters = hasArrayFilters || (converted.ArrayFilters != nil)
 		}
 		if err != nil {
-			return updateResult{}, err
+			return operation.UpdateResult{}, err
 		}
 
 		docs[i] = doc
 	}
 
-	retry := driver.RetryNone
-	if bw.collection.client.retryWrites && batch.canRetry {
-		retry = driver.RetryOncePerCommand
-	}
-
-	maxAdaptiveRetries := bw.collection.client.effectiveAdaptiveRetries(bw.collection.client.retryWrites)
-
-	op := updateOp{
-		updates:                   docs,
-		session:                   bw.session,
-		writeConcern:              bw.writeConcern,
-		monitor:                   bw.collection.client.monitor,
-		selector:                  bw.selector,
-		clock:                     bw.collection.client.clock,
-		database:                  bw.collection.db.name,
-		collection:                bw.collection.name,
-		deployment:                bw.collection.client.deployment,
-		crypt:                     bw.collection.client.cryptFLE,
-		serverAPI:                 bw.collection.client.serverAPI,
-		timeout:                   bw.collection.client.timeout,
-		logger:                    bw.collection.client.logger,
-		authenticator:             bw.collection.client.authenticator,
-		retry:                     &retry,
-		maxAdaptiveRetries:        maxAdaptiveRetries,
-		enableOverloadRetargeting: bw.collection.client.enableOverloadRetargeting,
-		hint:                      &hasHint,
-		arrayFilters:              &hasArrayFilters,
-	}
+	op := operation.NewUpdate(docs...).
+		Session(bw.session).WriteConcern(bw.writeConcern).CommandMonitor(bw.collection.client.monitor).
+		ServerSelector(bw.selector).ClusterClock(bw.collection.client.clock).
+		Database(bw.collection.db.name).Collection(bw.collection.name).
+		Deployment(bw.collection.client.deployment).Crypt(bw.collection.client.cryptFLE).Hint(hasHint).
+		ArrayFilters(hasArrayFilters).ServerAPI(bw.collection.client.serverAPI).
+		Timeout(bw.collection.client.timeout).Logger(bw.collection.client.logger).
+		Authenticator(bw.collection.client.authenticator)
 	if bw.comment != nil {
 		comment, err := marshalValue(bw.comment, bw.collection.bsonOpts, bw.collection.registry)
 		if err != nil {
-			return op.result(), err
+			return op.Result(), err
 		}
-		op.comment = comment
+		op.Comment(comment)
 	}
 	if bw.let != nil {
 		let, err := marshal(bw.let, bw.collection.bsonOpts, bw.collection.registry)
 		if err != nil {
-			return updateResult{}, err
+			return operation.UpdateResult{}, err
 		}
-		op.let = let
+		op = op.Let(let)
 	}
 	if bw.ordered != nil {
-		op.ordered = bw.ordered
+		op = op.Ordered(*bw.ordered)
 	}
 	if bw.bypassDocumentValidation != nil && *bw.bypassDocumentValidation {
-		op.bypassDocumentValidation = bw.bypassDocumentValidation
+		op = op.BypassDocumentValidation(*bw.bypassDocumentValidation)
 	}
+	retry := driver.RetryNone
+	if bw.collection.client.retryWrites && batch.canRetry {
+		retry = driver.RetryOncePerCommand
+	}
+	op = op.Retry(retry)
+
 	if bw.rawData != nil {
-		op.rawData = bw.rawData
+		op.RawData(*bw.rawData)
 	}
 	if len(bw.additionalCmd) > 0 {
-		op.additionalCmd = bw.additionalCmd
+		op.AdditionalCmd(bw.additionalCmd)
 	}
 
-	err := op.execute(ctx)
+	err := op.Execute(ctx)
 
-	return op.result(), err
+	return op.Result(), err
 }
 
 type updateDoc struct {

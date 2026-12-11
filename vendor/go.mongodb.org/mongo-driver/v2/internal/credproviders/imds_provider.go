@@ -19,12 +19,16 @@ import (
 )
 
 const (
+	// AzureProviderName provides a name of Azure provider
+	AzureProviderName = "AzureProvider"
+
 	azureURI = "http://169.254.169.254/metadata/identity/oauth2/token"
 )
 
 // An AzureProvider retrieves credentials from Azure IMDS.
 type AzureProvider struct {
 	httpClient   *http.Client
+	expiration   time.Time
 	expiryWindow time.Duration
 }
 
@@ -32,13 +36,14 @@ type AzureProvider struct {
 func NewAzureProvider(httpClient *http.Client, expiryWindow time.Duration) *AzureProvider {
 	return &AzureProvider{
 		httpClient:   httpClient,
+		expiration:   time.Time{},
 		expiryWindow: expiryWindow,
 	}
 }
 
-// Retrieve retrieves the keys from the Azure service.
-func (a *AzureProvider) Retrieve(ctx context.Context) (credentials.Value, error) {
-	var v credentials.Value
+// RetrieveWithContext retrieves the keys from the Azure service.
+func (a *AzureProvider) RetrieveWithContext(ctx context.Context) (credentials.Value, error) {
+	v := credentials.Value{ProviderName: AzureProviderName}
 	req, err := http.NewRequest(http.MethodGet, azureURI, nil)
 	if err != nil {
 		return v, fmt.Errorf("unable to retrieve Azure credentials: %w", err)
@@ -80,10 +85,19 @@ func (a *AzureProvider) Retrieve(ctx context.Context) (credentials.Value, error)
 	if err != nil {
 		return v, err
 	}
-	v.CanExpire = true
 	if expiration := expiresIn - a.expiryWindow; expiration > 0 {
-		v.Expires = time.Now().Add(expiration)
+		a.expiration = time.Now().Add(expiration)
 	}
 
 	return v, err
+}
+
+// Retrieve retrieves the keys from the Azure service.
+func (a *AzureProvider) Retrieve() (credentials.Value, error) {
+	return a.RetrieveWithContext(context.Background())
+}
+
+// IsExpired returns if the credentials have been retrieved.
+func (a *AzureProvider) IsExpired() bool {
+	return a.expiration.Before(time.Now())
 }
