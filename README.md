@@ -11,6 +11,30 @@ curl -sSL https://raw.githubusercontent.com/chaturvedi-prateek/migration-verifie
 ```
 (Alternatively, you can check out this repository then `./build.sh` to build from source.)
 
+## Local validation
+
+GitHub Actions is intentionally not used by this fork. Run the complete local
+check suite before committing:
+
+```
+./scripts/local_checks.sh
+```
+
+To enforce the checks on every commit:
+
+```
+./scripts/install_git_hook.sh
+```
+
+The live DocumentDB suite runs automatically when `SRC_URI` and `DST_URI` are
+set:
+
+```
+export SRC_URI='mongodb://...'
+export DST_URI='mongodb+srv://...'
+./scripts/local_checks.sh
+```
+
 Finally, run verification:
 ```
 ./migration_verifier \

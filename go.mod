@@ -1,6 +1,6 @@
 module github.com/10gen/migration-verifier
 
-go 1.26
+go 1.27
 
 require (
 	github.com/ccoveille/go-safecast/v2 v2.0.1
