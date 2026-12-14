@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -49,6 +50,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/samber/mo"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/event"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/mongo/readconcern"
@@ -369,12 +371,51 @@ func (verifier *Verifier) buildClientOpts(
 	return opts
 }
 
+func (verifier *Verifier) buildChangeStreamCommandMonitor(clusterName string) *event.CommandMonitor {
+	return &event.CommandMonitor{
+		Failed: func(_ context.Context, failed *event.CommandFailedEvent) {
+			if failed.CommandName != "aggregate" && failed.CommandName != "getMore" {
+				return
+			}
+
+			codeName := ""
+			labels := []string(nil)
+			var commandErr mongo.CommandError
+			if stderrors.As(failed.Failure, &commandErr) {
+				codeName = commandErr.Name
+				labels = slices.Clone(commandErr.Labels)
+			}
+
+			logEvent := verifier.logger.Warn().
+				Str("cluster", clusterName).
+				Str("command", failed.CommandName).
+				Int("errorCode", util.GetErrorCode(failed.Failure)).
+				Str("connectionID", failed.ConnectionID).
+				Int64("requestID", failed.RequestID).
+				Dur("duration", failed.Duration)
+
+			if codeName != "" {
+				logEvent = logEvent.Str("errorCodeName", codeName)
+			}
+			if len(labels) > 0 {
+				logEvent = logEvent.Strs("errorLabels", labels)
+			}
+
+			logEvent.
+				Err(failed.Failure).
+				Msg("Change stream command failed.")
+		},
+	}
+}
+
 func (verifier *Verifier) getClient(
 	ctx context.Context,
 	uri string,
 	rp *readpref.ReadPref,
+	clusterName string,
 ) (*mongo.Client, *options.ClientOptions, error) {
 	opts := verifier.buildClientOpts(uri, rp)
+	opts.SetMonitor(verifier.buildChangeStreamCommandMonitor(clusterName))
 
 	client, err := mongo.Connect(opts)
 	if err != nil {
@@ -493,7 +534,7 @@ func (verifier *Verifier) GetDstReplSetName() option.Option[string] {
 
 func (verifier *Verifier) SetMetaURI(ctx context.Context, uri string) error {
 	var err error
-	verifier.metaClient, _, err = verifier.getClient(ctx, uri, readpref.Primary())
+	verifier.metaClient, _, err = verifier.getClient(ctx, uri, readpref.Primary(), "metadata")
 	if err != nil {
 		return errors.Wrapf(err, "connect to metadata")
 	}

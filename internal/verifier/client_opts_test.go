@@ -1,10 +1,15 @@
 package verifier
 
 import (
+	"bytes"
 	"testing"
 
+	"github.com/10gen/migration-verifier/internal/logger"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/event"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 )
 
 // TestBuildClientOpts_HTTPClient guards against a regression that segfaulted
@@ -35,4 +40,40 @@ func TestBuildClientOpts_HTTPClient(t *testing.T) {
 			)
 		})
 	}
+}
+
+func TestChangeStreamCommandMonitor_RecordsFailedAggregateAndGetMore(t *testing.T) {
+	var output bytes.Buffer
+	zlogger := zerolog.New(&output)
+	verifier := &Verifier{logger: logger.NewLogger(&zlogger, &output)}
+
+	monitor := verifier.buildChangeStreamCommandMonitor("source")
+	require.NotNil(t, monitor)
+	require.NotNil(t, monitor.Failed)
+
+	for _, commandName := range []string{"aggregate", "getMore"} {
+		t.Run(commandName, func(t *testing.T) {
+			monitor.Failed(t.Context(), &event.CommandFailedEvent{
+				CommandFinishedEvent: event.CommandFinishedEvent{
+					CommandName:  commandName,
+					ConnectionID: "127.0.0.1:27017",
+					RequestID:    42,
+				},
+				Failure: mongo.CommandError{
+					Code:    17287,
+					Name:    "BadQuery",
+					Message: "Bad query specified",
+					Labels:  []string{"TransientSomehow"},
+				},
+			})
+		})
+	}
+
+	logOutput := output.String()
+	require.Contains(t, logOutput, `"cluster":"source"`)
+	require.Contains(t, logOutput, `"command":"aggregate"`)
+	require.Contains(t, logOutput, `"command":"getMore"`)
+	require.Contains(t, logOutput, `"errorCode":17287`)
+	require.NotContains(t, logOutput, "resumeToken")
+	require.NotContains(t, logOutput, "mongodb://")
 }

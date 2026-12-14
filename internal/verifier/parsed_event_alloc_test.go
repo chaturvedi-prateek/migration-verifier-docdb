@@ -45,3 +45,64 @@ func TestParsedEventUnmarshal_NoExtraAllocs(t *testing.T) {
 		avg, budget,
 	)
 }
+
+func TestParsedEventUnmarshal_ChangeEventShapes(t *testing.T) {
+	testCases := []struct {
+		name string
+		doc  bson.M
+	}{
+		{
+			name: "insert",
+			doc: bson.M{
+				"operationType": "insert",
+				"ns":            bson.M{"db": "db", "coll": "coll"},
+				"_docID":        "string-id",
+				"fullDocument":  bson.M{"_id": "string-id", "v": 1},
+				"clusterTime":   bson.Timestamp{T: 1, I: 1},
+			},
+		},
+		{
+			name: "update missing optional fullDocument",
+			doc: bson.M{
+				"operationType": "update",
+				"ns":            bson.M{"db": "db", "coll": "coll"},
+				"_docID":        bson.NewObjectID(),
+			},
+		},
+		{
+			name: "replace with nested array",
+			doc: bson.M{
+				"operationType": "replace",
+				"ns":            bson.M{"db": "db", "coll": "coll"},
+				"_docID":        bson.D{{"a", 1}, {"b", bson.A{2, "x"}}},
+				"fullDocument":  bson.M{"_id": bson.D{{"a", 1}}, "nested": bson.A{bson.M{"v": 1}}},
+			},
+		},
+		{
+			name: "delete",
+			doc: bson.M{
+				"operationType": "delete",
+				"ns":            bson.M{"db": "db", "coll": "coll"},
+				"_docID":        bson.Binary{Subtype: 0, Data: []byte{1, 2, 3}},
+			},
+		},
+		{
+			name: "supported DDL shape without document id",
+			doc: bson.M{
+				"operationType": "createIndexes",
+				"ns":            bson.M{"db": "db", "coll": "coll"},
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := bson.Raw(lo.Must(bson.Marshal(tc.doc)))
+
+			var event ParsedEvent
+			require.NoError(t, event.UnmarshalFromBSON(raw))
+			require.Equal(t, tc.doc["operationType"], event.OpType)
+			require.NotNil(t, event.Ns)
+		})
+	}
+}

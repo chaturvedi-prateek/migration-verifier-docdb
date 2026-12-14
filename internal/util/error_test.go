@@ -21,6 +21,7 @@ func (suite *UnitTestSuite) TestIsTransientError() {
 		{mongo.WriteConcernError{}, true},
 		{mongo.CommandError{Code: 6}, true},
 		{mongo.CommandError{Code: 42}, false},
+		{mongo.CommandError{Code: 17287, Message: "Bad query specified"}, false},
 		{mongo.CommandError{Code: 175}, true},
 		{mongo.CommandError{Code: 0}, false},
 		{mongo.CommandError{Code: 0, Message: "not master"}, true},
