@@ -372,7 +372,7 @@ CursorLoop:
 	infoLog := o.logger.Info()
 	if ts, has := o.lastChangeEventTime.Load().Get(); has {
 		infoLog = infoLog.Any("lastEventTime", ts)
-		o.startAtTS = lo.ToPtr(ts)
+		o.startAtTS.Store(option.Some(ts))
 	} else {
 		infoLog = infoLog.Str("lastEventTime", "none")
 	}

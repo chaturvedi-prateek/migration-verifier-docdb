@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/10gen/migration-verifier/mslices"
 	"github.com/pkg/errors"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/topology"
@@ -42,6 +43,16 @@ func (suite *UnitTestSuite) TestIsTransientError() {
 		// Test wrapped sentinel errors - these should be transient when unwrapped correctly
 		{errors.Wrap(io.EOF, "connection lost"), true},
 		{errors.Wrap(io.ErrUnexpectedEOF, "unexpected close"), true},
+
+		// Change stream history-lost errors (including DocumentDB's code 136) are fatal, not transient.
+		{mongo.CommandError{
+			Code:    136,
+			Message: "CappedPositionLost: CollectionScan died due to position in capped collection being deleted.",
+		}, false},
+		{mongo.CommandError{
+			Code:    286,
+			Message: "ChangeStreamHistoryLost",
+		}, false},
 	}
 	for _, c := range testCases {
 		if c.expect {
@@ -174,4 +185,43 @@ func (suite *UnitTestSuite) TestErrorChainHasMessageWithMultipleWrappedErrors() 
 		suite.True(errorChainHasMessage(wrapped, "no reachable servers"),
 			"should find message in deeply nested multiple wrapped errors")
 	})
+}
+
+func (suite *UnitTestSuite) TestChangeStreamHistoryLostIsNotTransient() {
+	docDBExpiredTokenErr := mongo.CommandError{
+		Code:    136,
+		Message: "CappedPositionLost: CollectionScan died due to position in capped collection being deleted.",
+	}
+
+	wrappedDocDBErr := errors.Wrapf(
+		docDBExpiredTokenErr,
+		"source change stream reader cannot resume from its persisted token",
+	)
+
+	docDBWithResumableLabel := mongo.CommandError{
+		Code:    136,
+		Message: "CappedPositionLost: CollectionScan died due to position in capped collection being deleted.",
+		Labels:  mslices.Of("ResumableChangeStreamError"),
+	}
+
+	mongoHistoryLostErr := mongo.CommandError{
+		Code:    286,
+		Message: "ChangeStreamHistoryLost: Resume of change stream was not possible",
+	}
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"raw DocumentDB expired resume token", docDBExpiredTokenErr},
+		{"wrapped DocumentDB expired resume token", wrappedDocDBErr},
+		{"DocumentDB expired resume token with resumable label", docDBWithResumableLabel},
+		{"MongoDB ChangeStreamHistoryLost", mongoHistoryLostErr},
+		{"wrapped MongoDB ChangeStreamHistoryLost", errors.Wrap(mongoHistoryLostErr, "opening change stream")},
+	} {
+		suite.Run(tc.name, func() {
+			suite.True(IsChangeStreamHistoryLostError(tc.err))
+			suite.False(IsTransientError(tc.err))
+		})
+	}
 }

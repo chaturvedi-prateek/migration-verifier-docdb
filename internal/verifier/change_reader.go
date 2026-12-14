@@ -114,13 +114,14 @@ type ChangeReaderCommon struct {
 	running        bool
 	eventBatchChan chan eventBatch
 	writesOffTS    *util.Eventual[bson.Timestamp]
+	writesOffOnce  *sync.Once
 
 	lastChangeEventTime *msync.TypedAtomic[option.Option[bson.Timestamp]]
 	lastSeenClusterTime *msync.TypedAtomic[option.Option[bson.Timestamp]]
 
 	currentTimestamps *msync.TypedAtomic[option.Option[readerCurrentTimestamps]]
 
-	startAtTS *bson.Timestamp
+	startAtTS *msync.TypedAtomic[option.Option[bson.Timestamp]]
 
 	batchSizeHistory *history.History[int]
 
@@ -169,9 +170,11 @@ func newChangeReaderCommon(clusterName whichCluster) ChangeReaderCommon {
 		eventBatchChan:        make(chan eventBatch, batchChanBufferSize),
 		eventRecorder:         NewEventRecorder(),
 		writesOffTS:           util.NewEventual[bson.Timestamp](),
+		writesOffOnce:         &sync.Once{},
 		currentTimestamps:     msync.NewTypedAtomic(option.None[readerCurrentTimestamps]()),
 		lastChangeEventTime:   msync.NewTypedAtomic(option.None[bson.Timestamp]()),
 		lastSeenClusterTime:   msync.NewTypedAtomic(option.None[bson.Timestamp]()),
+		startAtTS:             msync.NewTypedAtomic(option.None[bson.Timestamp]()),
 		batchSizeHistory:      history.New[int](time.Minute),
 		warnedNoOperationTime: &sync.Once{},
 		cumulativeEventCounts: msync.NewDataGuard(api.ChangeEventCounts{}),
@@ -238,15 +241,18 @@ func (rc *ChangeReaderCommon) GetCumulativeEventCounts() api.ChangeEventCounts {
 }
 
 func (rc *ChangeReaderCommon) getStartTimestamp() bson.Timestamp {
-	if rc.startAtTS == nil {
+	ts, has := rc.startAtTS.Load().Get()
+	if !has {
 		panic("no start timestamp yet?!?")
 	}
 
-	return *rc.startAtTS
+	return ts
 }
 
 func (rc *ChangeReaderCommon) setWritesOff(ts bson.Timestamp) {
-	rc.writesOffTS.Set(ts)
+	rc.writesOffOnce.Do(func() {
+		rc.writesOffTS.Set(ts)
+	})
 }
 
 func (rc *ChangeReaderCommon) isRunning() bool {
@@ -402,7 +408,7 @@ func (rc *ChangeReaderCommon) start(
 		return errors.Wrapf(err, "creating change stream")
 	}
 
-	rc.startAtTS = &startTS
+	rc.startAtTS.Store(option.Some(startTS))
 
 	rc.running = true
 

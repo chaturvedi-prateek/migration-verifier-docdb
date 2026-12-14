@@ -5,9 +5,108 @@ import (
 
 	"github.com/10gen/migration-verifier/internal/util"
 	"github.com/10gen/migration-verifier/mslices"
+	"github.com/mongodb-labs/migration-tools/mongotools/index"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
+
+func TestCheckDocumentDBPrimaryRouting(t *testing.T) {
+	for _, curTest := range []struct {
+		name      string
+		uri       string
+		shouldErr bool
+	}{
+		{
+			name: "allows ordinary single-host connection",
+			uri:  "mongodb://docdb.example:27017/",
+		},
+		{
+			name:      "rejects directConnection true",
+			uri:       "mongodb://docdb.example:27017/?directConnection=true",
+			shouldErr: true,
+		},
+		{
+			name:      "rejects connect direct",
+			uri:       "mongodb://docdb.example:27017/?connect=direct",
+			shouldErr: true,
+		},
+		{
+			name: "allows multi-host discovery connection",
+			uri:  "mongodb://docdb-1.example:27017,docdb-2.example:27017/",
+		},
+		{
+			name:      "rejects multi-host direct connection",
+			uri:       "mongodb://docdb-1.example:27017,docdb-2.example:27017/?directConnection=true",
+			shouldErr: true,
+		},
+	} {
+		t.Run(curTest.name, func(t *testing.T) {
+			err := checkDocumentDBPrimaryRouting(curTest.uri)
+			if curTest.shouldErr {
+				require.Error(t, err)
+				assert.ErrorContains(t, err, "direct")
+				return
+			}
+
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestPrepareSourceURIForDocumentDB(t *testing.T) {
+	t.Run("auto-detection preserves an ordinary single-host URI", func(t *testing.T) {
+		uri := "mongodb://docdb.example:27017/"
+		actual, err := PrepareSourceURI(uri, util.FlavorAuto)
+		require.NoError(t, err)
+		assert.Equal(t, uri, actual)
+	})
+
+	for _, curTest := range []struct {
+		name      string
+		uri       string
+		expected  string
+		shouldErr bool
+	}{
+		{
+			name:     "ordinary single host remains discovery-routed",
+			uri:      "mongodb://docdb.example:27017/",
+			expected: "mongodb://docdb.example:27017/",
+		},
+		{
+			name:     "multi-host remains discovery-routed",
+			uri:      "mongodb://docdb-1.example:27017,docdb-2.example:27017/",
+			expected: "mongodb://docdb-1.example:27017,docdb-2.example:27017/",
+		},
+		{
+			name:      "directConnection true is rejected",
+			uri:       "mongodb://docdb.example:27017/?directConnection=true",
+			shouldErr: true,
+		},
+		{
+			name:      "connect direct is rejected",
+			uri:       "mongodb://docdb.example:27017/?connect=direct",
+			shouldErr: true,
+		},
+		{
+			name:      "multi-host direct is rejected",
+			uri:       "mongodb://docdb-1.example:27017,docdb-2.example:27017/?directConnection=true",
+			shouldErr: true,
+		},
+	} {
+		t.Run(curTest.name, func(t *testing.T) {
+			actual, err := PrepareSourceURI(curTest.uri, util.FlavorDocumentDB)
+			if curTest.shouldErr {
+				require.Error(t, err)
+				assert.Empty(t, actual)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, curTest.expected, actual)
+		})
+	}
+}
 
 // TestChangeStreamScope_Covers checks the enablement rules that Amazon
 // DocumentDB documents: a collection has change streams enabled if the
@@ -134,18 +233,17 @@ func TestAnyScopeIsClusterWide(t *testing.T) {
 	assert.False(t, anyScopeIsClusterWide(nil))
 }
 
-// TestCheckDocumentDBReadPreference ensures the verifier only accepts read
-// preferences that route to the primary. Without gossiped cluster time the
-// verifier cannot pin reads with afterClusterTime, so it depends on
-// DocumentDB’s read-after-write guarantee, which only the primary provides.
+// TestCheckDocumentDBReadPreference ensures the verifier only accepts the
+// primary read preference. Without gossiped cluster time the verifier cannot
+// pin reads with afterClusterTime, so it depends on DocumentDB’s
+// read-after-write guarantee, which only the primary provides; even
+// primaryPreferred can silently fall back to an eventually-consistent replica.
 func TestCheckDocumentDBReadPreference(t *testing.T) {
-	for _, mode := range mslices.Of("primary", "primaryPreferred") {
-		t.Run(mode+" is allowed", func(t *testing.T) {
-			assert.NoError(t, checkDocumentDBReadPreference(mode))
-		})
-	}
+	t.Run("primary is allowed", func(t *testing.T) {
+		assert.NoError(t, checkDocumentDBReadPreference("primary"))
+	})
 
-	for _, mode := range mslices.Of("secondary", "secondaryPreferred", "nearest") {
+	for _, mode := range mslices.Of("primaryPreferred", "secondary", "secondaryPreferred", "nearest") {
 		t.Run(mode+" is rejected", func(t *testing.T) {
 			err := checkDocumentDBReadPreference(mode)
 
@@ -153,6 +251,69 @@ func TestCheckDocumentDBReadPreference(t *testing.T) {
 			assert.ErrorContains(t, err, "primary")
 		})
 	}
+}
+
+func TestNormalizeIndexSpecForDocumentDB_TextIndex(t *testing.T) {
+	marshalSpec := func(t *testing.T, doc bson.D) bson.Raw {
+		t.Helper()
+		raw, err := bson.Marshal(doc)
+		require.NoError(t, err)
+		return raw
+	}
+
+	docDBTextSpec := marshalSpec(t, bson.D{
+		{"v", int32(4)},
+		{"key", bson.D{{"_fts", "text"}, {"_ftsx", int32(1)}}},
+		{"name", "body_text"},
+		{"ns", "mydb.mycoll"},
+		{"weights", bson.D{{"body", int32(1)}}},
+		{"default_language", "english"},
+		{"textIndexVersion", int32(1)},
+	})
+
+	t.Run("matches MongoDB text index with default language_override", func(t *testing.T) {
+		mongoTextSpec := marshalSpec(t, bson.D{
+			{"v", int32(2)},
+			{"key", bson.D{{"_fts", "text"}, {"_ftsx", int32(1)}}},
+			{"name", "body_text"},
+			{"weights", bson.D{{"body", int32(1)}}},
+			{"default_language", "english"},
+			{"language_override", "language"},
+			{"textIndexVersion", int32(3)},
+		})
+
+		normDocDB, err := normalizeIndexSpecForDocumentDB(docDBTextSpec)
+		require.NoError(t, err)
+
+		normMongo, err := normalizeIndexSpecForDocumentDB(mongoTextSpec)
+		require.NoError(t, err)
+
+		diffOpt, err := index.DescribeSpecDifferences(normDocDB, normMongo)
+		require.NoError(t, err)
+		assert.True(t, diffOpt.IsNone(), "expected no diff, got %v", diffOpt)
+	})
+
+	t.Run("detects custom language_override mismatch", func(t *testing.T) {
+		mongoCustomLangSpec := marshalSpec(t, bson.D{
+			{"v", int32(2)},
+			{"key", bson.D{{"_fts", "text"}, {"_ftsx", int32(1)}}},
+			{"name", "body_text"},
+			{"weights", bson.D{{"body", int32(1)}}},
+			{"default_language", "english"},
+			{"language_override", "idioma"},
+			{"textIndexVersion", int32(3)},
+		})
+
+		normDocDB, err := normalizeIndexSpecForDocumentDB(docDBTextSpec)
+		require.NoError(t, err)
+
+		normMongo, err := normalizeIndexSpecForDocumentDB(mongoCustomLangSpec)
+		require.NoError(t, err)
+
+		diffOpt, err := index.DescribeSpecDifferences(normDocDB, normMongo)
+		require.NoError(t, err)
+		assert.True(t, diffOpt.IsSome(), "expected mismatch for custom language_override")
+	})
 }
 
 func TestFlavor_IsDocumentDB(t *testing.T) {

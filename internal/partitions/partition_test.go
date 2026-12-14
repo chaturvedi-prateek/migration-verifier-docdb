@@ -92,6 +92,46 @@ func (suite *UnitTestSuite) TestVersioning() {
 		expectedExprFilter,
 		roundTripBSON(suite.T(), filter),
 	)
+
+	// DocumentDB 4.0 uses $expr instead of array $type predicates.
+	qp, err = partition.GetQueryParameters(
+		&util.ClusterInfo{
+			VersionArray: mslices.Of(4, 0, 0),
+			Flavor:       util.FlavorDocumentDB,
+		},
+		nil,
+	)
+	suite.Require().NoError(err)
+	findOptions = qp.ToFindOptions()
+	filter = getFilterFromFindOptions(findOptions)
+	suite.Require().Equal(
+		expectedExprFilter,
+		roundTripBSON(suite.T(), filter),
+	)
+}
+
+func (suite *UnitTestSuite) TestFilterIdBounds_DocumentDB40CrossTypeUsesExpr() {
+	docdbInfo := &util.ClusterInfo{
+		VersionArray: mslices.Of(4, 0, 0),
+		Flavor:       util.FlavorDocumentDB,
+	}
+
+	minKey := bsontools.ToRawValue(bson.MinKey{})
+	maxKey := bsontools.ToRawValue(bson.MaxKey{})
+
+	predicates, err := FilterIdBounds(docdbInfo, minKey, maxKey)
+	suite.Require().NoError(err)
+
+	expectedExpr, err := getExprPredicates(minKey, maxKey)
+	suite.Require().NoError(err)
+	suite.Assert().Equal(
+		roundTripBSON(suite.T(), bson.D{{"$and", expectedExpr}}),
+		roundTripBSON(suite.T(), bson.D{{"$and", predicates}}),
+	)
+
+	raw, err := bson.Marshal(bson.D{{"$and", predicates}})
+	suite.Require().NoError(err)
+	suite.Assert().NotContains(string(raw), "$type")
 }
 
 func getFilterFromFindOptions(opts bson.D) any {

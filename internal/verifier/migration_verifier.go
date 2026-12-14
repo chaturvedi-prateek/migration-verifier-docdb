@@ -206,6 +206,15 @@ type Verifier struct {
 	srcChangeReader changeReader
 	dstChangeReader changeReader
 
+	writesOffMux sync.Mutex
+
+	fetchClusterTime func(
+		context.Context,
+		*logger.Logger,
+		*mongo.Client,
+		util.Flavor,
+	) (bson.Timestamp, error)
+
 	readConcernSetting ReadConcernSetting
 	ddlHandling        DDLHandling
 
@@ -282,6 +291,7 @@ func NewVerifier(settings VerifierSettings, logPath string) *Verifier {
 		nsMap:                           NewNSMap(),
 
 		changeHandlingErr: util.NewEventual[error](),
+		fetchClusterTime:  GetNewClusterTime,
 
 		srcLastRecheckedTS: msync.NewDataGuard(bson.Timestamp{}),
 		dstLastRecheckedTS: msync.NewDataGuard(bson.Timestamp{}),
@@ -371,10 +381,127 @@ func (verifier *Verifier) buildClientOpts(
 	return opts
 }
 
+func isChangeStreamAggregate(cmd bson.Raw) bool {
+	pipelineVal, err := cmd.LookupErr("pipeline")
+	if err != nil {
+		return false
+	}
+
+	pipeline, ok := pipelineVal.ArrayOK()
+	if !ok {
+		return false
+	}
+
+	firstStage, err := pipeline.IndexErr(0)
+	if err != nil {
+		return false
+	}
+
+	firstDoc, ok := firstStage.DocumentOK()
+	if !ok {
+		return false
+	}
+
+	_, err = firstDoc.LookupErr("$changeStream")
+	return err == nil
+}
+
 func (verifier *Verifier) buildChangeStreamCommandMonitor(clusterName string) *event.CommandMonitor {
+	var mu sync.Mutex
+	inFlightAggregates := make(map[int64]struct{})
+	inFlightGetMores := make(map[int64]int64)
+	changeStreamCursors := make(map[int64]struct{})
+
 	return &event.CommandMonitor{
+		Started: func(_ context.Context, started *event.CommandStartedEvent) {
+			switch started.CommandName {
+			case "aggregate":
+				if isChangeStreamAggregate(started.Command) {
+					mu.Lock()
+					inFlightAggregates[started.RequestID] = struct{}{}
+					mu.Unlock()
+				}
+			case "getMore":
+				cursorVal, err := started.Command.LookupErr("getMore")
+				if err != nil {
+					return
+				}
+				cursorID, ok := cursorVal.AsInt64OK()
+				if !ok || cursorID == 0 {
+					return
+				}
+
+				mu.Lock()
+				if _, tracked := changeStreamCursors[cursorID]; tracked {
+					inFlightGetMores[started.RequestID] = cursorID
+				}
+				mu.Unlock()
+			case "killCursors":
+				cursorsVal, err := started.Command.LookupErr("cursors")
+				if err != nil {
+					return
+				}
+				cursorsArr, ok := cursorsVal.ArrayOK()
+				if !ok {
+					return
+				}
+				vals, err := cursorsArr.Values()
+				if err != nil {
+					return
+				}
+
+				mu.Lock()
+				for _, val := range vals {
+					if cursorID, ok := val.AsInt64OK(); ok {
+						delete(changeStreamCursors, cursorID)
+					}
+				}
+				mu.Unlock()
+			}
+		},
+		Succeeded: func(_ context.Context, succeeded *event.CommandSucceededEvent) {
+			switch succeeded.CommandName {
+			case "aggregate":
+				mu.Lock()
+				_, tracked := inFlightAggregates[succeeded.RequestID]
+				delete(inFlightAggregates, succeeded.RequestID)
+				if tracked {
+					if cursorVal, err := succeeded.Reply.LookupErr("cursor", "id"); err == nil {
+						if cursorID, ok := cursorVal.AsInt64OK(); ok && cursorID != 0 {
+							changeStreamCursors[cursorID] = struct{}{}
+						}
+					}
+				}
+				mu.Unlock()
+			case "getMore":
+				mu.Lock()
+				cursorID, tracked := inFlightGetMores[succeeded.RequestID]
+				delete(inFlightGetMores, succeeded.RequestID)
+				if tracked {
+					if cursorVal, err := succeeded.Reply.LookupErr("cursor", "id"); err == nil {
+						if replyCursorID, ok := cursorVal.AsInt64OK(); ok && replyCursorID == 0 {
+							delete(changeStreamCursors, cursorID)
+						}
+					}
+				}
+				mu.Unlock()
+			}
+		},
 		Failed: func(_ context.Context, failed *event.CommandFailedEvent) {
-			if failed.CommandName != "aggregate" && failed.CommandName != "getMore" {
+			var tracked bool
+
+			mu.Lock()
+			switch failed.CommandName {
+			case "aggregate":
+				_, tracked = inFlightAggregates[failed.RequestID]
+				delete(inFlightAggregates, failed.RequestID)
+			case "getMore":
+				_, tracked = inFlightGetMores[failed.RequestID]
+				delete(inFlightGetMores, failed.RequestID)
+			}
+			mu.Unlock()
+
+			if !tracked {
 				return
 			}
 
@@ -443,69 +570,84 @@ func (verifier *Verifier) WritesOff(ctx context.Context) error {
 	verifier.logger.Debug().
 		Msg("WritesOff called.")
 
-	var srcFinalTs, dstFinalTs bson.Timestamp
-	var err error
+	verifier.writesOffMux.Lock()
+	defer verifier.writesOffMux.Unlock()
 
-	// The anonymous function here makes it easier to ensure
-	// that we unlock the mutex.
-	err = func() error {
-		verifier.mux.Lock()
-		defer verifier.mux.Unlock()
+	verifier.mux.RLock()
+	if verifier.writesOff {
+		verifier.mux.RUnlock()
+		return errors.New("writesOff already set")
+	}
 
-		if verifier.writesOff {
-			return errors.New("writesOff already set")
-		}
-		verifier.writesOff = true
+	srcReader := verifier.srcChangeReader
+	dstReader := verifier.dstChangeReader
+	srcClient := verifier.srcClient
+	dstClient := verifier.dstClient
+	srcClusterInfo := verifier.srcClusterInfo
+	dstClusterInfo := verifier.dstClusterInfo
+	verifier.mux.RUnlock()
 
-		verifier.logger.Debug().Msg("Signaling that writes are done.")
-
-		srcFinalTs, err = GetNewClusterTime(
-			ctx,
-			verifier.logger,
-			verifier.srcClient,
-			verifier.srcClusterInfo.Flavor,
-		)
-		if err != nil {
-			return errors.Wrapf(err, "failed to fetch source's cluster time")
-		}
-
-		dstFinalTs, err = GetNewClusterTime(
-			ctx,
-			verifier.logger,
-			verifier.dstClient,
-			verifier.dstClusterInfo.Flavor,
-		)
-		if err != nil {
-			return errors.Wrapf(err, "failed to fetch destination's cluster time")
-		}
-
-		return nil
-	}()
-	if err != nil {
+	if srcReader == nil || dstReader == nil {
+		return errors.New("change readers are not initialized")
+	}
+	if srcClusterInfo == nil || dstClusterInfo == nil {
+		return errors.New("cluster information is not initialized")
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	// This has to happen outside the lock because the change readers
-	// might be inserting docs into the recheck queue, which happens
-	// under the lock.
-	for _, readerAndTS := range []struct {
-		reader changeReader
-		ts     bson.Timestamp
-	}{
-		{verifier.srcChangeReader, srcFinalTs},
-		{verifier.dstChangeReader, dstFinalTs},
-	} {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-verifier.changeHandlingErr.Ready():
-			return errors.Wrapf(
-				verifier.changeHandlingErr.Get(),
-				"tried to send writes-off timestamp to %s, but change handling already failed", readerAndTS.reader)
-		default:
-			readerAndTS.reader.setWritesOff(readerAndTS.ts)
-		}
+	verifier.logger.Debug().Msg("Signaling that writes are done.")
+
+	fetchClusterTime := verifier.fetchClusterTime
+	if fetchClusterTime == nil {
+		fetchClusterTime = GetNewClusterTime
 	}
+
+	srcFinalTs, err := fetchClusterTime(
+		ctx,
+		verifier.logger,
+		srcClient,
+		srcClusterInfo.Flavor,
+	)
+	if err != nil {
+		return errors.Wrap(err, "failed to fetch source's cluster time")
+	}
+
+	dstFinalTs, err := fetchClusterTime(
+		ctx,
+		verifier.logger,
+		dstClient,
+		dstClusterInfo.Flavor,
+	)
+	if err != nil {
+		return errors.Wrap(err, "failed to fetch destination's cluster time")
+	}
+
+	// Everything above can fail and is therefore deliberately completed before
+	// publishing either timestamp. Once publication begins, it cannot be
+	// interrupted: readers must always observe both halves of the transition.
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-verifier.changeHandlingErr.Ready():
+		changeErr := verifier.changeHandlingErr.Get()
+		if changeErr != nil {
+			return errors.Wrap(
+				changeErr,
+				"change handling failed before writes-off timestamps were published",
+			)
+		}
+		return errors.New("change handling stopped before writes-off timestamps were published")
+	default:
+	}
+
+	srcReader.setWritesOff(srcFinalTs)
+	dstReader.setWritesOff(dstFinalTs)
+
+	verifier.mux.Lock()
+	verifier.writesOff = true
+	verifier.mux.Unlock()
 
 	return nil
 }
@@ -1873,10 +2015,23 @@ func (verifier *Verifier) partitionCollection(
 		if verifier.srcIsDocumentDB() {
 			// DocumentDB supports neither $sampleRate nor $bucketAuto, so
 			// both of the MongoDB partitioners below are unavailable.
-			_, err = verifier.createPartitionTasksWithIndexWalk(ctx, task, shardKeyFields)
+			partitionsCount, err = verifier.createPartitionTasksWithIndexWalk(
+				ctx,
+				task,
+				shardKeyFields,
+			)
 			if err != nil {
 				return errors.Wrapf(err, "partitioning %#q by index walk", srcNs)
 			}
+
+			verifier.logger.Debug().
+				Int("workerNum", workerNum).
+				Any("task", task.PrimaryKey).
+				Str("namespace", srcNs).
+				Int("partitionsCount", partitionsCount).
+				Msg("Created partition tasks via _id index walk.")
+
+			return nil
 		} else if verifier.srcHasSampleRate() {
 			rangesCount, err := verifier.createPartitionIDRangeTasks(
 				ctx,

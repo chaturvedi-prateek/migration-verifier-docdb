@@ -13,6 +13,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/connstring"
 )
 
 // DocumentDB enables change streams per collection, per database, or
@@ -249,10 +250,10 @@ func docDBUnsupported(what, why, instead string) error {
 // from the primary are read-after-write consistent. A secondary read is only
 // eventually consistent, which would let a scan observe a state older than the
 // change stream’s start point — precisely the gap that rechecks are meant to
-// close.
+// close. Even primaryPreferred is unsafe because it can silently fall back to
+// an eventually-consistent replica during primary failover or unavailability.
 func checkDocumentDBReadPreference(mode string) error {
-	switch mode {
-	case "primary", "primaryPreferred":
+	if mode == "primary" {
 		return nil
 	}
 
@@ -264,6 +265,26 @@ func checkDocumentDBReadPreference(mode string) error {
 		mode,
 		"primary",
 	)
+}
+
+// checkDocumentDBPrimaryRouting rejects direct connections. A direct
+// connection can rewrite a primary read preference to primaryPreferred for a
+// single-host topology, allowing reads to fall back to a replica.
+func checkDocumentDBPrimaryRouting(uri string) error {
+	cs, err := connstring.ParseAndValidate(uri)
+	if err != nil {
+		return errors.Wrap(err, "failed to parse source connection string")
+	}
+
+	if (cs.DirectConnectionSet && cs.DirectConnection) ||
+		(cs.ConnectSet && cs.Connect == connstring.SingleConnect) {
+		return errors.Errorf(
+			"direct connections are not supported for DocumentDB verification: " +
+				"they do not guarantee primary read-after-write consistency",
+		)
+	}
+
+	return nil
 }
 
 // runDocumentDBSourcePreflight runs every DocumentDB-specific source check
@@ -361,16 +382,18 @@ func isCappedOption(opts bson.Raw) bool {
 // engine internals rather than the index's meaning, and so cannot be compared
 // between DocumentDB and MongoDB.
 //
-// Observed on DocumentDB 5.0.0 against MongoDB 7.0:
+// Observed on DocumentDB 5.0/8.0 against MongoDB 7.0+:
 //
 //	field                  DocumentDB   MongoDB
 //	v                      4            2
 //	ns                     present      absent (removed in MongoDB 4.4)
 //	2dsphereIndexVersion   1            3
+//	textIndexVersion       1            3
+//	language_override      absent       "language" (default)
 //
 // Everything that defines the index — key, unique, sparse,
 // partialFilterExpression, expireAfterSeconds — matches exactly, so dropping
-// these three fields compares the indexes that actually exist rather than the
+// these fields compares the indexes that actually exist rather than the
 // engines that hold them.
 //
 // The `v` mismatch is not merely noisy: the index comparator rejects
@@ -380,7 +403,14 @@ func isCappedOption(opts bson.Raw) bool {
 var docDBIncomparableIndexFields = mapset.NewSet(
 	"ns",
 	"2dsphereIndexVersion",
+	"textIndexVersion",
 )
+
+// docDBDefaultLanguageOverride is MongoDB’s default `language_override` value
+// for text indexes. DocumentDB omits the field when using the default, so
+// dropping the default value on both sides lets matching text indexes compare
+// equal while still catching non-default custom `language_override` values.
+const docDBDefaultLanguageOverride = "language"
 
 // docDBNormalizedIndexVersion is the `v` value we rewrite index specs to.
 //
@@ -414,6 +444,15 @@ func normalizeIndexSpecForDocumentDB(spec bson.Raw) (bson.Raw, error) {
 		if key == "v" {
 			kept = append(kept, bson.E{Key: key, Value: docDBNormalizedIndexVersion})
 			continue
+		}
+
+		// `language_override: "language"` is equivalent to the field being
+		// absent on DocumentDB text indexes.
+		if key == "language_override" {
+			asStr, ok := el.Value().StringValueOK()
+			if ok && asStr == docDBDefaultLanguageOverride {
+				continue
+			}
 		}
 
 		kept = append(kept, bson.E{Key: key, Value: el.Value()})

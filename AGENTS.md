@@ -47,3 +47,40 @@ Use `mslices.Of()` where useful to avoid cluttering the code with types.
 
 Always use `contextplus` variants of cancel/timeout/deadline. Never use the
 standard library’s functions; lint rejects them.
+
+# DocumentDB compatibility
+
+The following DocumentDB safeguards are enforced by `ruleguard` rules in
+`gorules/documentdb.go` (`golangci-lint`):
+
+- **Sessions**: Always pass `sessionOptsForFlavor(flavor)` to
+  `client.StartSession(...)` in `internal/verifier` so causal consistency is
+  disabled on DocumentDB (which rejects causal consistency with error 303 on
+  subsequent operations/resumes).
+- **Session timestamps**: Always call `util.GetSessionTimestamp(sess, flavor)`
+  rather than `util.GetClusterTimeFromSession(sess)`. DocumentDB never gossips
+  `$clusterTime`, so MongoDB reads `$clusterTime` while DocumentDB reads
+  `sess.OperationTime()`.
+- **Find readConcern**: Always construct find `readConcern` via
+  `buildFindReadConcern(flavor, afterClusterTime)` instead of constructing
+  `"afterClusterTime"` directly in `internal/verifier`; DocumentDB rejects
+  `afterClusterTime`.
+
+Additional DocumentDB invariants to preserve when modifying verifier code:
+
+- **Partitioning**: DocumentDB uses `createPartitionTasksWithIndexWalk` (with
+  `parent_task_id` and a `MaxKey` resume guard). Do not rely on `info.uuid`,
+  `$sampleRate`, or `$bucketAuto` when the source is DocumentDB.
+- **Query predicates**: `$expr` is supported on DocumentDB 4.0+ and used for
+  type-preserving `_id` range bounds.
+- **Change stream errors**: Error code 136 (`CappedPositionLost`) is
+  intentionally excluded from `transientErrorCodes`; DocumentDB returns it when
+  a change stream resume token ages out of retention, which is fatal.
+- **Metadata/index comparison**: Collection options and index specs (including
+  `text` and `2dsphere` engine-internal fields such as `v`, `ns`,
+  `2dsphereIndexVersion`, `textIndexVersion`, and default `language_override`)
+  are normalized via `normalizeCollectionOptionsForDocumentDB` and
+  `normalizeIndexSpecsForDocumentDB`.
+- **Read preference**: DocumentDB sources require `primary` readPreference
+  because replica reads are only eventually consistent and cannot be pinned
+  with `afterClusterTime`.

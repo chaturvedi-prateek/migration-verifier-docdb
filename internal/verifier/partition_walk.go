@@ -104,11 +104,12 @@ func (verifier *Verifier) createPartitionTasksWithIndexWalkRetryable(
 			IsCapped: false,
 		}
 
-		_, err := verifier.InsertPartitionVerificationTask(
+		_, err := verifier.insertPartitionVerificationTask(
 			ctx,
 			&partition,
 			shardFields,
 			dstNs,
+			option.Some(task.PrimaryKey),
 		)
 		if err != nil {
 			return errors.Wrapf(
@@ -139,6 +140,10 @@ func (verifier *Verifier) createPartitionTasksWithIndexWalkRetryable(
 	}
 
 	if resumeFrom, has := lowerBoundOpt.Get(); has {
+		if resumeFrom.Equal(bsontools.ToRawValue(bson.MaxKey{})) {
+			return 0, nil
+		}
+
 		verifier.logger.Info().
 			Any("resumeFrom", resumeFrom).
 			Str("namespace", srcNs).

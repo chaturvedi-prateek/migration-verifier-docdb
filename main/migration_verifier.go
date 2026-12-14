@@ -341,12 +341,7 @@ func main() {
 			}
 
 			if cCtx.Bool(checkOnly) {
-				err := verifier.WritesOff(ctx)
-				if err != nil {
-					return errors.Wrap(err, "failed to set writes off")
-				}
-
-				return verifier.CheckDriver(ctx, nil)
+				return verifier.RunCheckOnly(ctx, nil)
 			} else {
 				return verifier.RunServer(ctx, cCtx.Bool(startFlag))
 			}
@@ -557,9 +552,12 @@ func handleArgs(ctx context.Context, cCtx *cli.Context) (*verifier.Verifier, err
 	}
 
 	srcConnStr := cCtx.String(srcURI)
-	_, srcConnStr, err = mongotools.MaybeAddDirectConnection(srcConnStr)
+	srcConnStr, err = verifier.PrepareSourceURI(
+		srcConnStr,
+		util.Flavor(srcFlavorVal),
+	)
 	if err != nil {
-		return nil, errors.Wrap(err, "parsing source connection string")
+		return nil, err
 	}
 	err = v.SetSrcURI(ctx, srcConnStr)
 	if err != nil {

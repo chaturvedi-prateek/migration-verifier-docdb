@@ -136,6 +136,10 @@ func IsTransientError(err error) bool {
 		return false
 	}
 
+	if IsChangeStreamHistoryLostError(err) {
+		return false
+	}
+
 	// All w:majority write concern errors are retryable.
 	if _, ok := stderrors.AsType[mongo.WriteConcernError](err); ok {
 		return true
@@ -268,14 +272,16 @@ var transientErrorCodes = mapset.NewSet(
 	// to an election. See REP-2926.
 	70, // ShardNotFound
 
-	89,    // NetworkTimeout
-	90,    // CallbackCanceled
-	91,    // ShutdownInProgress
-	112,   // WriteConflict
-	117,   // ConflictingOperationInProgress
-	133,   // FailedToSatisfyReadPreference
-	134,   // ReadConcernMajorityNotAvailableYet
-	136,   // CappedPositionLost
+	89,  // NetworkTimeout
+	90,  // CallbackCanceled
+	91,  // ShutdownInProgress
+	112, // WriteConflict
+	117, // ConflictingOperationInProgress
+	133, // FailedToSatisfyReadPreference
+	134, // ReadConcernMajorityNotAvailableYet
+	// Code 136 (CappedPositionLost) is intentionally excluded: DocumentDB
+	// returns it when a change stream resume token has aged out of retention,
+	// which is fatal and must not be retried.
 	175,   // QueryPlanKilled
 	187,   // LinearizableReadConcernError
 	189,   // PrimarySteppedDown

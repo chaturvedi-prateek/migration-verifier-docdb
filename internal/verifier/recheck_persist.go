@@ -177,10 +177,15 @@ func (verifier *Verifier) PersistChangeEvents(ctx context.Context, batch eventBa
 			)
 		}
 
+		var opTime bson.Timestamp
+		if changeEvent.ClusterTime != nil {
+			opTime = *changeEvent.ClusterTime
+		}
+
 		dbNames = append(dbNames, srcDBName)
 		collNames = append(collNames, srcCollName)
 		docIDs = append(docIDs, docID)
-		opTimes = append(opTimes, *changeEvent.ClusterTime)
+		opTimes = append(opTimes, opTime)
 
 		var dataSize int32
 		if changeEvent.FullDocLen.OrZero() > 0 {

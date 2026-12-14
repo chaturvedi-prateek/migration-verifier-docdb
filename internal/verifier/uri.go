@@ -4,10 +4,36 @@ import (
 	"context"
 
 	"github.com/10gen/migration-verifier/internal/util"
+	"github.com/mongodb-labs/migration-tools/mongotools"
 	"github.com/pkg/errors"
 	"github.com/samber/lo"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/connstring"
 )
+
+// PrepareSourceURI applies MongoDB-only URI defaults only when MongoDB is
+// already known. Auto-detected and DocumentDB sources retain topology
+// discovery because direct routing can fall back from the primary to an
+// eventually-consistent DocumentDB replica.
+func PrepareSourceURI(uri string, flavor util.Flavor) (string, error) {
+	if flavor.IsDocumentDB() {
+		if err := checkDocumentDBPrimaryRouting(uri); err != nil {
+			return "", err
+		}
+
+		return uri, nil
+	}
+
+	if flavor == util.FlavorAuto {
+		return uri, nil
+	}
+
+	_, prepared, err := mongotools.MaybeAddDirectConnection(uri)
+	if err != nil {
+		return "", errors.Wrap(err, "parsing source connection string")
+	}
+
+	return prepared, nil
+}
 
 func (verifier *Verifier) SetSrcURI(ctx context.Context, uri string) error {
 	client, clientOpts, err := verifier.getClient(ctx, uri, verifier.readPreference, "source")
@@ -46,6 +72,9 @@ func (verifier *Verifier) SetSrcURI(ctx context.Context, uri string) error {
 		// reads with afterClusterTime and instead depends on primary reads
 		// being read-after-write consistent.
 		if err := checkDocumentDBReadPreference(verifier.readPreferenceMode); err != nil {
+			return err
+		}
+		if err := checkDocumentDBPrimaryRouting(uri); err != nil {
 			return err
 		}
 	}

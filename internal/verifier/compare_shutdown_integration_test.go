@@ -11,6 +11,7 @@ import (
 	"github.com/10gen/migration-verifier/internal/verifier/compare"
 	"github.com/10gen/migration-verifier/internal/verifier/tasks"
 	"github.com/mongodb-labs/migration-tools/bsontools"
+	"github.com/mongodb-labs/migration-tools/option"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/event"
@@ -69,7 +70,8 @@ func TestFetchAndCompareStopsReaders(t *testing.T) {
 			v.srcClusterInfo, v.dstClusterInfo = &info, &info
 			start := bson.Timestamp{T: 1, I: 1}
 			srcCommon, dstCommon := newChangeReaderCommon(src), newChangeReaderCommon(dst)
-			srcCommon.startAtTS, dstCommon.startAtTS = &start, &start
+			srcCommon.startAtTS.Store(option.Some(start))
+			dstCommon.startAtTS.Store(option.Some(start))
 			v.srcChangeReader = &ChangeStreamReader{ChangeReaderCommon: srcCommon}
 			v.dstChangeReader = &ChangeStreamReader{ChangeReaderCommon: dstCommon}
 			v.docCompareMethod = compare.Binary

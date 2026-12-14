@@ -8,6 +8,7 @@ import (
 
 	"github.com/10gen/migration-verifier/agg"
 	"github.com/10gen/migration-verifier/agg/helpers"
+	"github.com/10gen/migration-verifier/contextplus"
 	"github.com/10gen/migration-verifier/internal/keystring"
 	"github.com/10gen/migration-verifier/internal/retry"
 	"github.com/10gen/migration-verifier/internal/util"
@@ -32,6 +33,22 @@ var supportedEventOpTypes = mapset.NewSet(
 	"replace",
 	"delete",
 )
+
+type mongoResourceCloser interface {
+	Close(context.Context) error
+}
+
+// closeMongoResourceWithCleanup closes cursors/change streams with a bounded
+// context so cancellation of the read context cannot prevent KillCursor.
+func closeMongoResourceWithCleanup(resource mongoResourceCloser) {
+	cleanupCtx, cleanupCancel := contextplus.WithTimeoutCause(
+		context.Background(),
+		10*time.Second,
+		errors.New("bounded MongoDB cursor/change-stream cleanup"),
+	)
+	defer cleanupCancel()
+	_ = resource.Close(cleanupCtx)
+}
 
 const (
 	maxChangeStreamAwaitTime = time.Second
@@ -330,7 +347,7 @@ func (csr *ChangeStreamReader) iterateChangeStream(
 
 	cs := csr.changeStream
 
-	defer cs.Close(sctx)
+	defer closeMongoResourceWithCleanup(cs)
 
 changeStreamLoop:
 	for {
@@ -378,7 +395,7 @@ changeStreamLoop:
 				}
 
 				csr.running = false
-				csr.startAtTS = &finalTs
+				csr.startAtTS.Store(option.Some(finalTs))
 
 				break changeStreamLoop
 			}
@@ -401,7 +418,7 @@ changeStreamLoop:
 						Msgf("%s has reached the writesOff timestamp. Shutting down.", csr)
 
 					csr.running = false
-					csr.startAtTS = &curTs
+					csr.startAtTS.Store(option.Some(curTs))
 
 					break changeStreamLoop
 				}
@@ -615,12 +632,19 @@ func (csr *ChangeStreamReader) createChangeStream(
 		return bson.Timestamp{}, errors.Wrap(err, "opening change stream")
 	}
 
+	opened := false
+	defer func() {
+		if !opened {
+			closeMongoResourceWithCleanup(changeStream)
+		}
+	}()
+
 	if !hasSavedToken {
 		// Usually the change stream’s initial response is empty, but sometimes
 		// there are events right away. We can discard those events because
 		// they’ve already happened, and our initial scan is yet to come.
 		if len(changeStream.ResumeToken()) == 0 {
-			_, _, err := mmongo.GetBatch(ctx, changeStream, nil, nil)
+			_, _, err := mmongo.GetBatch(sctx, changeStream, nil, nil)
 			if err != nil {
 				return bson.Timestamp{}, errors.Wrap(err, "discarding change stream’s initial events")
 			}
@@ -636,7 +660,6 @@ func (csr *ChangeStreamReader) createChangeStream(
 	// gossiped cluster time; on DocumentDB it is the session’s operationTime.
 	clusterTime, err := util.GetSessionTimestamp(sess, csr.clusterInfo.Flavor)
 	if err != nil {
-		changeStream.Close(sctx)
 		return bson.Timestamp{}, errors.Wrap(err, "failed to read cluster time from session")
 	}
 
@@ -656,7 +679,6 @@ func (csr *ChangeStreamReader) createChangeStream(
 	} else {
 		startTs, err = csr.resumeTokenTSExtractor(changeStream.ResumeToken())
 		if err != nil {
-			changeStream.Close(sctx)
 			return bson.Timestamp{}, errors.Wrap(err, "failed to extract timestamp from change stream's resume token")
 		}
 
@@ -680,6 +702,7 @@ func (csr *ChangeStreamReader) createChangeStream(
 	}
 
 	csr.changeStream = changeStream
+	opened = true
 
 	return startTs, nil
 }

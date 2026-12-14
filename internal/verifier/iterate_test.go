@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/10gen/migration-verifier/internal/testutil"
+	"github.com/10gen/migration-verifier/internal/util"
 	"github.com/10gen/migration-verifier/internal/verifier/compare"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/require"
@@ -55,6 +56,7 @@ func (s *IntegrationTestSuite) TestIterateCursorToComparator() {
 		receiver,
 		compare.NewBatchReadTimer(nil, 0),
 		nil,
+		util.FlavorMongoDB,
 	)
 	s.Require().NoError(err)
 

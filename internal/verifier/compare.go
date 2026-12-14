@@ -382,7 +382,9 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForNaturalPartition(
 			close(dstToCompareChannel)
 		}()
 
-		sess, err := verifier.dstClient.StartSession()
+		sess, err := verifier.dstClient.StartSession(
+			sessionOptsForFlavor(verifier.dstClusterInfo.Flavor),
+		)
 		if err != nil {
 			return errors.Wrapf(err, "starting session")
 		}
@@ -458,7 +460,9 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForNaturalPartition(
 				dstToCompareChannel,
 				readTimer,
 				readerMetrics,
+				verifier.dstClusterInfo.Flavor,
 			)
+			closeMongoResourceWithCleanup(theCursor)
 			if err != nil {
 				return errors.Wrap(
 					err,
@@ -508,7 +512,9 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForIDPartition(
 		//
 		// Ideally the driver would just expose the individual server responses’
 		// cluster times, but alas.
-		sess, err := verifier.srcClient.StartSession()
+		sess, err := verifier.srcClient.StartSession(
+			sessionOptsForFlavor(verifier.srcClusterInfo.Flavor),
+		)
 		if err != nil {
 			return errors.Wrapf(err, "starting session")
 		}
@@ -533,6 +539,8 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForIDPartition(
 		)
 
 		if err == nil {
+			defer closeMongoResourceWithCleanup(theCursor)
+
 			state.NoteSuccess("opened src find cursor")
 
 			_, err = iterateCursorToComparator(
@@ -542,6 +550,7 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForIDPartition(
 				srcChannel,
 				readTimer,
 				readerMetrics,
+				verifier.srcClusterInfo.Flavor,
 			)
 
 			err = errors.Wrap(
@@ -561,7 +570,9 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForIDPartition(
 	}
 
 	readDstCallback := func(ctx context.Context, state retry.SuccessNotifier) error {
-		sess, err := verifier.dstClient.StartSession()
+		sess, err := verifier.dstClient.StartSession(
+			sessionOptsForFlavor(verifier.dstClusterInfo.Flavor),
+		)
 		if err != nil {
 			return errors.Wrapf(err, "starting session")
 		}
@@ -586,6 +597,8 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForIDPartition(
 		)
 
 		if err == nil {
+			defer closeMongoResourceWithCleanup(theCursor)
+
 			state.NoteSuccess("opened dst find cursor")
 
 			_, err = iterateCursorToComparator(
@@ -595,6 +608,7 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForIDPartition(
 				dstChannel,
 				readTimer,
 				readerMetrics,
+				verifier.dstClusterInfo.Flavor,
 			)
 			err = errors.Wrap(
 				err,
@@ -630,6 +644,7 @@ func iterateCursorToComparator(
 	writer chan<- compare.ToComparatorMsg,
 	readTimer *compare.BatchReadTimer,
 	metrics compare.ReaderMetrics,
+	flavor util.Flavor,
 ) (int, error) {
 	sess := mongo.SessionFromContext(sctx)
 	if sess == nil {
@@ -674,9 +689,9 @@ func iterateCursorToComparator(
 
 		docsCount++
 
-		clusterTime, err := util.GetClusterTimeFromSession(sess)
+		clusterTime, err := util.GetSessionTimestamp(sess, flavor)
 		if err != nil {
-			return 0, errors.Wrap(err, "reading cluster time from session")
+			return 0, errors.Wrap(err, "reading timestamp from session")
 		}
 
 		needFlush := cmp.Or(
@@ -719,6 +734,21 @@ func getMapKey(buf []byte, docKeyValues []bson.RawValue) string {
 	}
 
 	return string(buf)
+}
+
+// buildFindReadConcern builds the readConcern document for a find command.
+// DocumentDB does not support afterClusterTime, so only level "majority" is
+// sent; MongoDB includes afterClusterTime to pin reads at or after the change
+// stream timestamp.
+func buildFindReadConcern(flavor util.Flavor, afterClusterTime bson.Timestamp) bson.D {
+	if flavor.IsDocumentDB() {
+		return bson.D{{"level", "majority"}}
+	}
+
+	return bson.D{ //nolint:gocritic // buildFindReadConcern is the single flavor-gated builder for afterClusterTime
+		{"level", "majority"},
+		{"afterClusterTime", afterClusterTime},
+	}
 }
 
 func (verifier *Verifier) getDocumentsCursor(
@@ -811,10 +841,7 @@ func (verifier *Verifier) getDocumentsCursor(
 	// or for the last generation, the change stream end time.
 	cmd = append(
 		cmd,
-		bson.E{"readConcern", bson.D{
-			{"level", "majority"},
-			{"afterClusterTime", readConcernTS},
-		}},
+		bson.E{"readConcern", buildFindReadConcern(clusterInfo.Flavor, readConcernTS)},
 	)
 
 	// Suppress this log for recheck tasks because the list of IDs can be

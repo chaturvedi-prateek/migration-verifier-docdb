@@ -67,7 +67,7 @@ func (verifier *Verifier) StartCheck(
 	go func() {
 		defer release()
 
-		err := verifier.runClaimedCheck(ctx, filter)
+		err := verifier.runClaimedCheck(ctx, filter, false)
 
 		if err != nil && ctx.Err() == nil {
 			verifier.logger.Error().
@@ -220,13 +220,29 @@ func (verifier *Verifier) CheckDriver(ctx context.Context, filter bson.D, testCh
 
 	defer release()
 
-	return verifier.runClaimedCheck(ctx, filter, testChan...)
+	return verifier.runClaimedCheck(ctx, filter, false, testChan...)
+}
+
+// RunCheckOnly runs a check with writes already off: it starts change handling,
+// immediately signals writes-off so the check finishes after draining, and
+// returns when the check completes.
+func (verifier *Verifier) RunCheckOnly(ctx context.Context, filter bson.D, testChan ...chan struct{}) error {
+	release := verifier.claimCheck()
+	if release == nil {
+		verifier.logger.Info().Msg("Verifier already checking the collections")
+		return nil
+	}
+
+	defer release()
+
+	return verifier.runClaimedCheck(ctx, filter, true, testChan...)
 }
 
 // runClaimedCheck runs a check that claimCheck has claimed.
 func (verifier *Verifier) runClaimedCheck(
 	ctx context.Context,
 	filter bson.D,
+	writesOffImmediately bool,
 	testChan ...chan struct{},
 ) error {
 	lo.Assert(verifier.running.Load(), "must be running")
@@ -306,9 +322,35 @@ func (verifier *Verifier) runClaimedCheck(
 
 	verifier.logger.Debug().Msg("Starting Check")
 
-	if err := verifier.startChangeHandling(ctx); err != nil {
+	checkHandlingCtx := ctx
+	var cancelCheckHandling context.CancelCauseFunc
+	if writesOffImmediately {
+		var checkHandlingCtxPlus *contextplus.C
+		checkHandlingCtxPlus, cancelCheckHandling = contextplus.WithCancelCause(ctx)
+		checkHandlingCtx = checkHandlingCtxPlus
+		defer cancelCheckHandling(errors.New("check-only operation complete"))
+	}
+
+	if err := verifier.startChangeHandling(checkHandlingCtx); err != nil {
 		verifier.mux.Unlock()
 		return err
+	}
+
+	if writesOffImmediately {
+		// WritesOff acquires verifier.mux and sends writes-off timestamps to
+		// the now-initialized and running change readers.
+		verifier.mux.Unlock()
+		err = verifier.WritesOff(ctx)
+		if err != nil {
+			cause := errors.Wrap(err, "failed to set writes off")
+			cancelCheckHandling(cause)
+			select {
+			case <-ctx.Done():
+			case <-verifier.changeHandlingErr.Ready():
+			}
+			return cause
+		}
+		verifier.mux.Lock()
 	}
 
 	err = verifier.CreateInitialTasksIfNeeded(ctx)

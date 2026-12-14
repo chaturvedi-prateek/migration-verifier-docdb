@@ -194,11 +194,8 @@ func FilterIdBounds(clusterInfo *util.ClusterInfo, lower, upper bson.RawValue) (
 	useExprFind := true
 
 	if clusterInfo != nil {
-		useExprFind = false
-
-		if clusterInfo.VersionArray != nil {
-			useExprFind = clusterInfo.VersionArray[0] >= 5
-		}
+		useExprFind = clusterInfo.Flavor.IsDocumentDB() ||
+			(len(clusterInfo.VersionArray) > 0 && clusterInfo.VersionArray[0] >= 5)
 	}
 
 	getPredicatesFunc := lo.Ternary(useExprFind, getExprPredicates, getExplicitTypeCheckPredicates)
